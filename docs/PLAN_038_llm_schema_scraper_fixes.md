@@ -506,7 +506,25 @@ Expected: `0`, or a small number if the 2-minute job analyzed a fresh listing be
 
 ---
 
-## Task 6: Production backfill [IN PROGRESS]
+## Task 6: Production backfill [DONE]
+
+> **Result, 2026-08-11.** The detached run finished with `/tmp/backfill.rc = 0` and the log line
+> `Backfill complete: analyzed=1590, failed=110 out of 1700`. The queue is empty: `llm_analyzed = false`
+> on active rows now reads `0`.
+>
+> **Cost.** OpenRouter usage read `$0.904693295` after the run, `limit_remaining` `$4.0953`. The last
+> documented reading before it was `$0.61873845` (post-trial, recorded in the Context section), so the
+> delta of `$0.28595` covers the Task 4 Step 3 gate (20 listings) plus the backfill (1700) = 1720
+> listings → **`$0.000166` per listing**, a third under the `$0.000248` trial rate. Total spend for the
+> plan stayed well below the `$0.51` estimate presented at the BREAK.
+>
+> **Type distribution** (active rows): `airplane` 555, `glider` 318, `helicopter` 47, `boat` 15,
+> `car` 10, `multicopter` 9, `NULL` 1160. The filter has real data on every category instead of one
+> all-NULL row.
+>
+> **Manufacturer quota:** 1.619 of 2.114 analyzed active rows carry a `manufacturer` = **76,6 %**,
+> against ~6 % (1 of 16) before the schema fix. `model_type` is set on 954 rows (45 %); the 1160 NULLs
+> are accessories, for which `null` is the documented correct answer.
 
 **Depends on:** Task 5
 
@@ -565,6 +583,20 @@ Expected: non-zero counts for `airplane`, `helicopter` and `glider` rather than 
 _Code review closed 2026-08-10 (python, cycle 1): MINOR — 0 critical, 0 high, 3 medium (all fixed), 2 low + 3 suggestions to backlog. See REVIEW_038._
 
 ## Verification
+
+_Run 2026-08-11. Automated: green. Manual: 3 of 4 done, the z-index check needs a human eye._
+
+| Check | Result |
+|---|---|
+| Backend `pytest tests/ -q` | **362 passed**, 0 failed |
+| Frontend `npm test -- --run` | 122 passed / **8 failed — all pre-existing** (backlog TEST-01, TEST-02, "Frontend-Tests rot 2026-08-10"); identical set on `main` before this plan |
+| Extraction quality | `mit_hersteller` 1.619/2.114 = **76,6 %** (pre-fix ~6 %) |
+| Scraper — no `Invalid IPv6 URL` abort | 10 consecutive `Update job complete` in the last 6 h, **0** `Update job failed` |
+| Filter end-to-end / z-index on mobile | **open — manual UI check by the Human** |
+
+Note: the local `backend` container cannot bind port 8002 (held by the unrelated `tradecore-executor`
+container), so the backend suite was run via `docker compose run --rm -T backend pytest tests/ -q`.
+Environment collision, not a project defect.
 
 Run once, after all tasks are `[IMPLEMENTED]`.
 
