@@ -627,6 +627,9 @@ CC() { $CT "cd /opt/rcn-scraper && docker compose -f docker-compose.yml -f docke
 #    (a post-migration snapshot could not prove data survived the migration)
 CC "exec -T db psql -U rcscout -d rcscout -tc 'SELECT COUNT(*) FROM listings;'"
 CC "exec -T db psql -U rcscout -d rcscout -tc 'SELECT COUNT(*) FROM llm_models;'"
+#    + full pre-deploy snapshot of the dev DB (cheap insurance, local file, not committed)
+CC "exec -T db pg_dump -U rcscout rcscout" > backups/pre_plan039_$(date +%F).sql
+ls -la backups/pre_plan039_*.sql
 
 # 1. Deploy the new backend to the dev CT (existing PLAN_010 path: build + up + health)
 ./deploy.sh
