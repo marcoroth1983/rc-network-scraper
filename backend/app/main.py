@@ -23,10 +23,8 @@ from app.notifications.registry import notification_registry
 from app.notifications.web_push_plugin import WebPushPlugin
 from app.analysis.job import run_analysis_job
 from app.analysis import model_cascade
-from app.db import AsyncSessionLocal
 from app.scrape_runner import start_update_job, start_recheck_job
 from app.scraper.ebay_orchestrator import run_ebay_fetch
-from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
 
@@ -104,82 +102,6 @@ async def lifespan(app: FastAPI):
         id="fav_status_sweep",
         replace_existing=True,
     )
-
-    # PLAN-021 one-shot — remove in next release
-    # asyncpg requires one statement per execute() call — no multi-statement strings.
-    async with AsyncSessionLocal() as session:
-        # Pre-pass: lowercase all existing values so CASE/IN comparisons work correctly
-        await session.execute(text(
-            "UPDATE listings SET model_type = LOWER(model_type) WHERE model_type IS NOT NULL"
-        ))
-        await session.execute(text(
-            "UPDATE listings SET model_subtype = LOWER(model_subtype) WHERE model_subtype IS NOT NULL"
-        ))
-        # Clamp model_type: set unknown values to NULL
-        await session.execute(text("""
-            UPDATE listings SET model_type = NULL
-            WHERE model_type IS NOT NULL
-              AND LOWER(model_type) NOT IN (
-                'airplane','helicopter','multicopter','glider','boat','car'
-              )
-        """))
-        # Normalize airplane subtypes
-        await session.execute(text("""
-            UPDATE listings SET model_subtype = CASE LOWER(model_subtype)
-                WHEN '3d'              THEN '3d'
-                WHEN 'high-wing'       THEN 'hochdecker'
-                WHEN 'high_wing'       THEN 'hochdecker'
-                WHEN 'highwing'        THEN 'hochdecker'
-                WHEN 'low_wing'        THEN 'tiefdecker'
-                WHEN 'shoulder_decker' THEN 'mitteldecker'
-                WHEN 'aerobatic'       THEN 'aerobatic'
-                WHEN 'acro'            THEN 'aerobatic'
-                WHEN 'pylon_racer'     THEN 'pylon'
-                WHEN 'motor_glider'    THEN NULL
-                WHEN 'motorglider'     THEN NULL
-                WHEN 'motorsegler'     THEN NULL
-                ELSE NULL
-            END
-            WHERE model_type = 'airplane'
-              AND LOWER(model_subtype) NOT IN (
-                'jet','warbird','trainer','scale','3d','nurflügler',
-                'hochdecker','tiefdecker','mitteldecker','delta','biplane',
-                'aerobatic','kit','hotliner','funflyer','speed','pylon'
-              )
-        """))
-        # Normalize glider subtypes
-        await session.execute(text("""
-            UPDATE listings SET model_subtype = CASE LOWER(model_subtype)
-                WHEN 'thermal'       THEN 'thermik'
-                WHEN 'motorglider'   THEN 'motorglider'
-                WHEN 'motor_glider'  THEN 'motorglider'
-                WHEN 'motor-glider'  THEN 'motorglider'
-                WHEN 'motorsegler'   THEN 'motorglider'
-                WHEN 'f3j'           THEN 'f3j'
-                WHEN 'f5j'           THEN 'f5j'
-                WHEN 'f5k'           THEN 'f5k'
-                WHEN 'f3b'           THEN 'f3b'
-                ELSE NULL
-            END
-            WHERE model_type = 'glider'
-              AND LOWER(model_subtype) NOT IN (
-                'thermik','hotliner','f3b','f3k','f3j','f5j','f5b','f5k',
-                'f3f','f3l','hangflug','dlg','scale','motorglider'
-              )
-        """))
-        # For all other model_types: clamp unknown subtypes to NULL
-        await session.execute(text("""
-            UPDATE listings SET model_subtype = NULL
-            WHERE model_type IN ('helicopter','multicopter','boat','car')
-              AND model_subtype IS NOT NULL
-              AND LOWER(model_subtype) NOT IN (
-                '700','580','600','550','500','450','420','380','scale',
-                'quadcopter','hexacopter','fpv',
-                'rennboot','segelboot','schlepper','submarine','yacht',
-                'buggy','monstertruck','crawler','tourenwagen','truggy','drift'
-              )
-        """))
-        await session.commit()
 
     scheduler.start()
     app.state.scheduler = scheduler
