@@ -233,7 +233,9 @@ def downgrade() -> None:
     op.drop_index(op.f('ix_push_subscriptions_user_id'), table_name='push_subscriptions')
     op.drop_table('push_subscriptions')
     op.drop_index(op.f('ix_login_events_user_id'), table_name='login_events')
-    op.drop_index(op.f('ix_login_events_logged_in_at'), table_name='login_events')
+    # logged_in_at index may already have been renamed back to
+    # idx_login_events_logged_in_at by 0002's downgrade — tolerate either name.
+    op.execute("DROP INDEX IF EXISTS ix_login_events_logged_in_at")
     op.drop_table('login_events')
     op.drop_table('users')
     op.drop_table('plz_geodata')
