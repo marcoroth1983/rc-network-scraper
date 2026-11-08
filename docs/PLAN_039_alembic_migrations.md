@@ -14,7 +14,7 @@
 1. `init_db()` no longer tolerates drift by patching columns at boot; a failed migration now aborts backend startup (loud instead of silent). Recovery: fix migration, restart.
 2. The PLAN-021 boot-time `model_type`/`model_subtype` normalization block in `main.py` is deleted (its own comment says "remove in next release"). Rows were normalized by months of boot runs; the PLAN-038 strict LLM schema writes normalized values. Residual dirty values are not re-clamped — accepted risk, flagged in `limitations.md` (Task 5).
 3. Backend image gains the `alembic` dependency (rebuild required).
-4. Pre-Alembic databases (local dev, homelab dev CT, prod VPS) are stamped at `0001` and then upgraded on first boot with the new code — `0002` runs as real DDL against them (drops the legacy duplicates, renames the logged_in_at index); schema state is otherwise untouched. Assumption: every existing DB has run the old `init_db()` to completion (it ran on every boot, everywhere). Guard: sentinel pair `listings.is_outdated` (PLAN-024) AND `user_notification_prefs.web_push_enabled` (PLAN-027, newest raw-SQL-chain object) must both exist, else the upgrade path runs and fails loudly on the existing tables. Prod needs **no manual step**; it picks this up on the next release.
+4. Pre-Alembic databases (local dev, homelab dev CT, prod VPS) are stamped at `0001` and then upgraded on first boot with the new code — `0002` runs as real DDL against them (drops the legacy duplicates, renames the logged_in_at index); schema state is otherwise untouched. Assumption: every existing DB has run the old `init_db()` to completion (it ran on every boot, everywhere). Guard: sentinel triple `listings.is_outdated` (PLAN-024), `user_notification_prefs.web_push_enabled` (PLAN-027) and `login_events.user_id` (PLAN-033 — the last object the historical chain created) must all exist, else the upgrade path runs and fails loudly on the existing tables. Prod needs **no manual step**; it picks this up on the next release.
 
 ---
 
@@ -451,11 +451,20 @@ async def init_db() -> None:
     Bootstrap for pre-Alembic databases (local dev, homelab dev CT, prod VPS):
     those were fully migrated by the historical init_db() ALTER chain on every
     boot, so the first boot on this code stamps them at 0001 and upgrades.
-    The sentinel check (listings.is_outdated — newest historical column,
-    PLAN-024) proves the ALTER chain completed; a database without it takes
-    the normal upgrade path, which fails loudly on existing tables rather
-    than mis-stamping.
+    The sentinel check requires listings.is_outdated (PLAN-024),
+    user_notification_prefs.web_push_enabled (PLAN-027) AND login_events.user_id
+    (PLAN-033 — the last object the historical chain created); together they
+    prove the chain ran to its final revision. A database without all three
+    takes the normal upgrade path, which fails loudly on existing tables
+    rather than mis-stamping.
     """
+    if os.environ.get("TEST_DATABASE_URL") and "pytest" not in sys.modules:
+        from sqlalchemy.engine import make_url
+
+        logger.warning(
+            "TEST_DATABASE_URL set outside pytest — migrations will target %s",
+            make_url(_resolved_database_url()).render_as_string(hide_password=True),
+        )
     probe_engine = create_async_engine(_resolved_database_url())
     try:
         async with probe_engine.connect() as conn:
@@ -463,12 +472,16 @@ async def init_db() -> None:
                 await conn.execute(text("SELECT to_regclass('alembic_version') IS NOT NULL"))
             ).scalar_one())
             if not has_version_table:
-                sentinel = (
+                sentinel_count = (
                     await conn.execute(text(
-                        "SELECT 1 FROM information_schema.columns "
-                        "WHERE table_name = 'listings' AND column_name = 'is_outdated'"
+                        "SELECT COUNT(*) FROM information_schema.columns "
+                        "WHERE (table_name = 'listings' AND column_name = 'is_outdated') "
+                        "OR (table_name = 'user_notification_prefs' "
+                        "AND column_name = 'web_push_enabled') "
+                        "OR (table_name = 'login_events' AND column_name = 'user_id')"
                     ))
-                ).scalar_one_or_none()
+                ).scalar_one()
+                sentinel = sentinel_count == 3
 
         if has_version_table:
             await asyncio.to_thread(_upgrade_head)
@@ -499,7 +512,7 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
         yield session
 ```
 
-Everything else currently in `db.py` (the old `init_db()` function, lines 18-334 of the current file) is deleted.
+Everything else currently in `db.py` (the old `init_db()` function, lines 18-334 of the current file) is deleted. _Code block synchronized 2026-11-08 with the shipped implementation (commits 7e4bb80, 9dfc16d + cycle-2 surgical follow-ups): live code carries the `TEST_DATABASE_URL`-outside-pytest warning (password-masked) and the triple sentinel._
 
 **Step 2: `backend/app/main.py` — delete the PLAN-021 block (lines 108-182)**, i.e. everything from `# PLAN-021 one-shot — remove in next release` down to the `await session.commit()` + closing `async with` block, inclusive. Also remove the now-unused imports `from app.db import AsyncSessionLocal` (line 26) and `from sqlalchemy import text` (line 29). The lifespan call `await init_db()` (lines 37-38) stays byte-identical.
 
@@ -627,6 +640,9 @@ git commit -m "test(backend): rebuild test schema via alembic upgrade; add drift
 
 ---
 
+_Code review closed 2026-11-08 (python, cycle 1): 1 HIGH + 3 MEDIUM + 3 LOW fixed; 1 additional 0001 downgrade defect caught by the mandated smoke test. See REVIEW_039._
+_Code review closed 2026-11-08 (python, cycle 2): MINOR — all cycle-1 blockers verified resolved; 3 LOW fixed surgically (triple sentinel, credential-safe log, structural assertions), 2 items deferred to backlog. See REVIEW_039._
+
 ## Verification
 
 Runs per the **Execution Environment** section: everything on the homelab dev CT via SSH — only `./deploy.sh` and the tar sync run locally. Frontend tests are out of scope (8 pre-existing failures tracked in `backlog.md`).
@@ -682,7 +698,7 @@ CC "exec -T db psql -U rcscout -d rcscout_fresh -Atc 'SELECT tablename FROM pg_t
 CC "exec -T db psql -U rcscout -c 'DROP DATABASE IF EXISTS rcscout_fresh;'"
 ```
 
-**Prod (out of scope, for the record):** next release boot stamps the VPS DB at `0001` and upgrades — `0002` drops the two redundant legacy duplicate indexes and renames `idx_login_events_logged_in_at` (dual sentinel present). No manual step. Risk window: if prod were ever behind on the old ALTER chain, stamping would skip the missing objects — the sentinel check routes such a DB to the upgrade path, which fails loudly instead of silently mis-stamping.
+**Prod (out of scope, for the record):** next release boot stamps the VPS DB at `0001` and upgrades — `0002` drops the two redundant legacy duplicate indexes and renames `idx_login_events_logged_in_at` (sentinel triple present; verified 2026-11-08: prod DB user `rcscout` is superuser, so the stamp/DDL path is fully privileged). No manual step. Risk window: if prod were ever behind on the old ALTER chain, stamping would skip the missing objects — the sentinel check routes such a DB to the upgrade path, which fails loudly instead of silently mis-stamping.
 
 ---
 
@@ -701,6 +717,8 @@ CC "exec -T db psql -U rcscout -c 'DROP DATABASE IF EXISTS rcscout_fresh;'"
   - Rollback to a pre-PLAN-039 image after the stamp bootstrap recreates the legacy duplicate indexes (`ix_push_subscriptions_user`, `idx_login_events_*` via the old `init_db()` raw SQL) and they persist — accepted, cosmetic (identical btree definitions, one extra write overhead each).
   - The stamp bootstrap (`init_db()` version-table probe → stamp+upgrade) is not concurrency-safe — single-instance deployment assumption; a pg advisory lock is only needed at scale-out.
   - Backlog note: drift-guard `compare_server_default` triage (review SUGGESTION-1) — deferred as YAGNI at this scale; revisit if a server_default drift ever ships silently.
+  - `alembic downgrade base` drops all tables as real DDL — on stamped databases (stamp ≠ applied 0001) that means data loss. Never run downgrades against `rcscout`; downgrades are for scratch/test databases only. Documented in the limitations entry.
+  - Backlog note: automate the downgrade smoke test (`downgrade base` → `upgrade head`) as an integration test (review cycle-2 SUGGESTION-1) — deferred: session-scoped fixture ordering makes it non-trivial; the manual Verification step guards the release path for now.
 - `CHANGELOG.md`: Alembic migration chain replaces boot-time ALTER pile; existing environments are stamped at `0001` and migrated to head (0002 index renames); breaking: failed migrations abort startup.
 
 **Commit:**
