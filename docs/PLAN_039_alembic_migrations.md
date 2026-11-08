@@ -97,7 +97,7 @@ Policy: canonical names win. Migration `0002` **drops** the two redundant legacy
 
 ---
 
-### Task 1: Alembic scaffolding (async env, settings-driven URL) [IMPLEMENTED]
+### Task 1: Alembic scaffolding (async env, settings-driven URL) [DONE]
 
 **Files:**
 - Modify: `backend/requirements.txt`
@@ -219,7 +219,7 @@ git commit -m "feat(backend): add alembic scaffolding (async env, settings-drive
 
 ---
 
-### Task 2: Baseline migration `0001` + index alignment `0002` [IMPLEMENTED]
+### Task 2: Baseline migration `0001` + index alignment `0002` [DONE]
 
 > **Resolution note 2026-11-08:** the originally planned `0002` (pure renames) was found defective during
 > the Step 6 reconciliation — the dev DB already carries the canonical `create_all` index names alongside
@@ -378,7 +378,7 @@ git commit -m "feat(backend): baseline schema migration 0001 + legacy index alig
 
 ---
 
-### Task 3: Replace `init_db()` with the Alembic runner; delete PLAN-021 block [IMPLEMENTED]
+### Task 3: Replace `init_db()` with the Alembic runner; delete PLAN-021 block [DONE]
 
 **Depends on:** Task 2
 
@@ -525,7 +525,7 @@ git commit -m "feat(backend): replace init_db DDL pile with alembic upgrade runn
 
 ---
 
-### Task 4: Test harness — build schema via Alembic; drift guard replaces the ALTER guard [IMPLEMENTED]
+### Task 4: Test harness — build schema via Alembic; drift guard replaces the ALTER guard [DONE]
 
 **Depends on:** Task 3
 
@@ -644,6 +644,20 @@ _Code review closed 2026-11-08 (python, cycle 1): 1 HIGH + 3 MEDIUM + 3 LOW fixe
 _Code review closed 2026-11-08 (python, cycle 2): MINOR — all cycle-1 blockers verified resolved; 3 LOW fixed surgically (triple sentinel, credential-safe log, structural assertions), 2 items deferred to backlog. See REVIEW_039._
 
 ## Verification
+
+**Verification executed 2026-11-08 — ALL STEPS PASSED** (CT host `webdev`, branch `plan/039_alembic_migrations` @ 12fe04f):
+- Step 0: baselines listings=8018, llm_models=4, users=0; pre-deploy snapshot `backups/pre_plan039_2026-11-08.sql` (9.1 MB, local, gitignored).
+- Step 1: `./deploy.sh` healthy; boot log proves the stamp path: `Pre-Alembic database detected — stamping 0001 + upgrade` → `stamp_revision -> 0001` → `upgrade 0001 -> 0002`.
+- Step 2: `alembic current` = `0002 (head)`; idempotent restart clean; `/health` ok.
+- Step 3: full backend suite **364 passed / 0 failed** (5:10 min on CT).
+- Step 4: data intact (listings=8018, llm_models=4 vs step-0 baseline).
+- Step 5: index convergence — canonical names only.
+- Step 6: fresh-DB path: `upgrade head` from zero → 0001 → 0002, 12 tables; downgrade smoke `head → base → head` 3/3, 12 tables restored.
+- Prod image: `Dockerfile.prod` builds and ships `alembic/` + `alembic.ini` (verified on CT).
+
+**Incidents during verification (both resolved):**
+1. Full-suite failure `test_log_plugin_receives_match` — REAL regression caught by this gate: `alembic/env.py` `fileConfig()` disabled every pre-existing logger (default `disable_existing_loggers=True`), silencing `app.*` plugin logging after any migration run (proven via probe: `logger.disabled == True` after the session fixture). Fixed in 12fe04f (`disable_existing_loggers=False`); suite green after re-run. Note: fix landed after code-review cycle 2 closed — 1-line standard fix, verified by the full suite, flagged to the Human.
+2. Legacy duplicate indexes reappeared during step 5 — self-inflicted: a main-branch tree was synced to the CT for a pre-existing-check; the dev backend (bind mount + `--reload`) hot-reloaded to the old `init_db()` and recreated them. Data untouched (counts verified). Cleaned with exactly 0002's DDL. Lesson: never sync a non-branch tree to the CT while its backend runs with `--reload`.
 
 Runs per the **Execution Environment** section: everything on the homelab dev CT via SSH — only `./deploy.sh` and the tar sync run locally. Frontend tests are out of scope (8 pre-existing failures tracked in `backlog.md`).
 
