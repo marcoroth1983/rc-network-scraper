@@ -6,7 +6,6 @@ Run with:
 """
 
 import pytest
-import pytest_asyncio
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,18 +35,7 @@ class TestAnalysisColumnsExist:
 
     @pytest.mark.integration
     async def test_all_analysis_columns_present(self, test_engine) -> None:
-        """After init_db() the listings table must have all PLAN-014 columns."""
-        from app.db import init_db  # noqa: PLC0415
-
-        import app.db as db_module  # noqa: PLC0415
-
-        original_engine = db_module.engine
-        db_module.engine = test_engine
-        try:
-            await init_db()
-        finally:
-            db_module.engine = original_engine
-
+        """After alembic upgrade head the listings table has all PLAN-014 columns."""
         async with test_engine.connect() as conn:
             column_names: list[str] = await conn.run_sync(
                 lambda sync_conn: [

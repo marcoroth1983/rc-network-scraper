@@ -1,42 +1,50 @@
-"""Regression test for init_db() schema migrations.
+"""Guard: ORM models and the Alembic chain must not drift.
 
-Guards against the saved_searches drift (PLAN-031): columns added to a model
-after its table already exists must be mirrored as explicit ALTERs in init_db(),
-or prod (where the table pre-exists) is missing them. conftest rebuilds the
-schema from Base.metadata, so only a legacy-shaped table reproduces the bug.
+Replaces the PLAN-031 init_db() ALTER guard. The conftest session fixture builds
+the test schema via `alembic upgrade head`; this test then compares the migrated
+schema against Base.metadata. A column added to a model without a migration fails
+here — the same drift class that 500'd prod saved_searches in PLAN-031.
 """
 import pytest
-from sqlalchemy import text
+from alembic.autogenerate import compare_metadata
+from alembic.runtime.migration import MigrationContext
+from app.models import Base
 
-import app.db as db_module
-from app.db import init_db
+pytestmark = pytest.mark.integration
 
-_FILTER_COLUMNS = [
-    "price_min", "price_max", "drive_type", "completeness", "shipping_available",
-    "model_type", "model_subtype", "show_outdated", "only_sold",
-]
+# Objects the baseline manages by hand — no SQLAlchemy model exists for them
+# (tables incl. their indexes are excluded via the table filter; the index on
+# the ORM table user_favorites and its three snapshot columns need explicit
+# entries). Exactly these are excluded — anything else that drifts trips the guard.
+_HAND_MANAGED_TABLES = {"llm_models", "user_notification_prefs"}
+_HAND_MANAGED_COLUMNS = {
+    ("user_favorites", "last_known_is_sold"),
+    ("user_favorites", "last_known_price_numeric"),
+    ("user_favorites", "last_known_scraped_at"),
+}
+_HAND_MANAGED_INDEXES = {"ix_user_favorites_user_id"}
+
+
+def _include_object(obj, name, type_, reflected, compare_to):
+    if type_ == "table" and name in _HAND_MANAGED_TABLES:
+        return False
+    if type_ == "column" and (obj.table.name, name) in _HAND_MANAGED_COLUMNS:
+        return False
+    if type_ == "index" and name in _HAND_MANAGED_INDEXES:
+        return False
+    return True
 
 
 @pytest.mark.asyncio
-@pytest.mark.integration
-async def test_init_db_readds_saved_search_filter_columns(test_engine, monkeypatch):
-    # Bind init_db() to the test engine (it uses the module-global `engine`).
-    monkeypatch.setattr(db_module, "engine", test_engine)
+async def test_upgrade_head_leaves_no_model_drift(test_engine):
+    def _diff(sync_conn):
+        ctx = MigrationContext.configure(
+            sync_conn,
+            opts={"compare_type": True, "include_object": _include_object},
+        )
+        return compare_metadata(ctx, Base.metadata)
 
-    # Simulate the legacy prod table: drop the 9 filter columns.
-    async with test_engine.begin() as conn:
-        for col in _FILTER_COLUMNS:
-            await conn.execute(text(f"ALTER TABLE saved_searches DROP COLUMN IF EXISTS {col}"))
+    async with test_engine.connect() as conn:
+        diffs = await conn.run_sync(_diff)
 
-    # Run the real migration.
-    await init_db()
-
-    # All 9 columns must exist again.
-    async with test_engine.begin() as conn:
-        result = await conn.execute(text(
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_name = 'saved_searches'"
-        ))
-        present = {row[0] for row in result.fetchall()}
-    missing = [c for c in _FILTER_COLUMNS if c not in present]
-    assert not missing, f"init_db did not add columns: {missing}"
+    assert diffs == [], f"Schema drift between models and migrations: {diffs}"

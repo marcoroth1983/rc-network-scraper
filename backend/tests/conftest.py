@@ -37,61 +37,20 @@ def test_db_url() -> str:
 @pytest_asyncio.fixture(scope="session")
 async def test_engine(test_db_url: str):
     """Create a single async engine for the entire test session."""
-    from app.models import Base  # noqa: PLC0415
-
     engine = create_async_engine(test_db_url, echo=False)
 
-    # Drop and recreate all tables to ensure schema is always up to date.
-    # Manually-created tables (not in Base.metadata) that have FK references to
-    # ORM-managed tables must be dropped first, otherwise drop_all fails with
-    # DependentObjectsStillExistError when it tries to DROP TABLE users.
+    # Rebuild the schema exclusively from the Alembic chain — the same path prod
+    # takes. No create_all, no mirrored ALTERs.
     async with engine.begin() as conn:
-        await conn.execute(text("DROP TABLE IF EXISTS push_subscriptions CASCADE"))
-        await conn.execute(text("DROP TABLE IF EXISTS user_notification_prefs CASCADE"))
-        # PLAN-027: telegram_link_tokens may still exist in DBs created before this plan
-        await conn.execute(text("DROP TABLE IF EXISTS telegram_link_tokens CASCADE"))
-        await conn.run_sync(Base.metadata.drop_all)
-        await conn.run_sync(Base.metadata.create_all)
-        # Apply incremental migrations that are not in ORM models (mirror init_db pattern)
-        await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(20) NOT NULL DEFAULT 'member'"))
-        await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ"))
-        # PLAN-015: user_favorites is already in Base.metadata via UserFavorite model,
-        # but the snapshot columns are not in the ORM model — add them here
-        await conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS last_known_is_sold BOOLEAN"))
-        await conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS last_known_price_numeric NUMERIC(10,2)"))
-        await conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS last_known_scraped_at TIMESTAMPTZ"))
-        # PLAN-019/027: user_notification_prefs table
-        await conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS user_notification_prefs (
-                user_id            INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-                new_search_results BOOLEAN NOT NULL DEFAULT TRUE,
-                fav_sold           BOOLEAN NOT NULL DEFAULT TRUE,
-                fav_price          BOOLEAN NOT NULL DEFAULT TRUE,
-                fav_deleted        BOOLEAN NOT NULL DEFAULT TRUE,
-                web_push_enabled   BOOLEAN NOT NULL DEFAULT TRUE,
-                updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
-            )
-        """))
-        # PLAN-027: push_subscriptions table (mirror of init_db)
-        await conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS push_subscriptions (
-                id           SERIAL PRIMARY KEY,
-                user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                endpoint     TEXT NOT NULL UNIQUE,
-                p256dh       TEXT NOT NULL,
-                auth         TEXT NOT NULL,
-                user_agent   TEXT,
-                device_label TEXT,
-                last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
-            )
-        """))
-        await conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_push_subscriptions_user ON push_subscriptions (user_id)"
-        ))
+        await conn.execute(text("DROP SCHEMA public CASCADE"))
+        await conn.execute(text("CREATE SCHEMA public"))
+
+    os.environ["TEST_DATABASE_URL"] = test_db_url  # env.py AND init_db() read this
+    from app.db import init_db
+
+    await init_db()  # fresh DB → alembic upgrade head (exercises the real runner)
 
     yield engine
-
     await engine.dispose()
 
 
@@ -121,8 +80,9 @@ def patch_async_session_local(test_engine) -> None:
     it directly (from app.db import AsyncSessionLocal), so that all call-sites
     hit the test DB rather than production.
     """
-    import app.db as _db_module  # noqa: PLC0415
-    import importlib  # noqa: PLC0415
+    import importlib
+
+    import app.db as _db_module
 
     test_factory = async_sessionmaker(
         bind=test_engine,
@@ -176,10 +136,10 @@ async def clean_listings(db_session: AsyncSession) -> None:
 @pytest_asyncio.fixture()
 async def api_client(test_engine) -> AsyncGenerator[AsyncClient, None]:
     """AsyncClient wired to the test DB via dependency_overrides."""
-    from app.api.deps import get_current_user  # noqa: PLC0415
-    from app.db import get_session  # noqa: PLC0415
-    from app.main import app  # noqa: PLC0415
-    from app.models import User  # noqa: PLC0415
+    from app.api.deps import get_current_user
+    from app.db import get_session
+    from app.main import app
+    from app.models import User
 
     factory = async_sessionmaker(
         bind=test_engine, class_=AsyncSession, expire_on_commit=False
@@ -227,13 +187,14 @@ def reset_scrape_runner():
     reset_state()
 
 
-from dataclasses import dataclass  # noqa: E402
+from dataclasses import dataclass
+from datetime import UTC
 
 
 @pytest_asyncio.fixture()
 async def db_user(db_session: AsyncSession):
     """Insert a test user and return the ORM object."""
-    from app.models import User  # noqa: PLC0415
+    from app.models import User
 
     user = User(
         google_id="test-google-tg",
@@ -250,10 +211,11 @@ async def db_user(db_session: AsyncSession):
 @pytest_asyncio.fixture()
 async def db_listing(db_session: AsyncSession):
     """Insert a minimal listing and return its id."""
-    from sqlalchemy import text as _text  # noqa: PLC0415
-    from datetime import datetime, timezone  # noqa: PLC0415
+    from datetime import datetime
 
-    now = datetime.now(timezone.utc)
+    from sqlalchemy import text as _text
+
+    now = datetime.now(UTC)
     await db_session.execute(
         _text("""
             INSERT INTO listings (external_id, url, title, description, author, scraped_at, images, tags)
@@ -278,7 +240,7 @@ class _UserWithSubs:
 @pytest_asyncio.fixture()
 async def seeded_user_with_subs(db_session: AsyncSession) -> _UserWithSubs:
     """Insert a user + two push_subscription rows."""
-    from sqlalchemy import text as _text  # noqa: PLC0415
+    from sqlalchemy import text as _text
 
     await db_session.execute(
         _text("""
@@ -306,7 +268,7 @@ async def seeded_user_with_subs(db_session: AsyncSession) -> _UserWithSubs:
 @pytest_asyncio.fixture()
 async def other_user_with_sub(db_session: AsyncSession) -> _UserWithSubs:
     """Insert a different user + one subscription — for ownership-isolation tests."""
-    from sqlalchemy import text as _text  # noqa: PLC0415
+    from sqlalchemy import text as _text
 
     await db_session.execute(
         _text("""
@@ -331,11 +293,11 @@ async def other_user_with_sub(db_session: AsyncSession) -> _UserWithSubs:
 @pytest_asyncio.fixture()
 async def admin_client(test_engine, db_session: AsyncSession) -> AsyncGenerator[tuple[AsyncClient, int], None]:
     """AsyncClient authenticated as an admin user (role='admin'). Yields (client, admin_id)."""
-    from sqlalchemy import text as _text  # noqa: PLC0415
-    from app.api.deps import get_current_user  # noqa: PLC0415
-    from app.db import get_session  # noqa: PLC0415
-    from app.main import app  # noqa: PLC0415
-    from app.models import User  # noqa: PLC0415
+    from app.api.deps import get_current_user
+    from app.db import get_session
+    from app.main import app
+    from app.models import User
+    from sqlalchemy import text as _text
 
     await db_session.execute(
         _text("""
@@ -366,8 +328,8 @@ async def admin_client(test_engine, db_session: AsyncSession) -> AsyncGenerator[
 
     # Also override require_any_admin (admin routes now use dual-auth dep, not require_admin).
     # google_id matches the inserted admin row so self-guards work correctly.
-    from app.api.deps import require_any_admin  # noqa: PLC0415
-    from app.cockpit_auth import CockpitOperator  # noqa: PLC0415
+    from app.api.deps import require_any_admin
+    from app.cockpit_auth import CockpitOperator
 
     async def _fake_cockpit_operator() -> CockpitOperator:
         return CockpitOperator(
@@ -389,11 +351,11 @@ async def admin_client(test_engine, db_session: AsyncSession) -> AsyncGenerator[
 @pytest_asyncio.fixture()
 async def authenticated_client(test_engine, db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
     """AsyncClient authenticated as a fresh test user (inserted after clean_listings)."""
-    from sqlalchemy import text as _text  # noqa: PLC0415
-    from app.api.deps import get_current_user  # noqa: PLC0415
-    from app.db import get_session  # noqa: PLC0415
-    from app.main import app  # noqa: PLC0415
-    from app.models import User  # noqa: PLC0415
+    from app.api.deps import get_current_user
+    from app.db import get_session
+    from app.main import app
+    from app.models import User
+    from sqlalchemy import text as _text
 
     # Insert user in the same db_session that already passed clean_listings
     await db_session.execute(
@@ -426,8 +388,8 @@ async def authenticated_client(test_engine, db_session: AsyncSession) -> AsyncGe
 
     # Override require_any_admin to return 403 for non-admin access tests.
     # Admin routes use require_any_admin (not require_admin) after dual-auth refactor.
-    from app.api.deps import require_any_admin  # noqa: PLC0415
-    from fastapi import HTTPException as _HTTPException  # noqa: PLC0415
+    from app.api.deps import require_any_admin
+    from fastapi import HTTPException as _HTTPException
 
     async def _forbid_admin() -> None:
         raise _HTTPException(status_code=403, detail="Admin role required")
