@@ -15,7 +15,11 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # disable_existing_loggers MUST stay False: fileConfig's default (True) disables
+    # every logger already registered but not listed in alembic.ini — the app's own
+    # loggers (app.*, uvicorn.*) exist before migrations run (lifespan/pytest
+    # collection) and would be silenced for the rest of the process.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # prepend_sys_path = . in alembic.ini makes `app` importable from /app (container CWD).
 from app.models import Base  # noqa: E402
