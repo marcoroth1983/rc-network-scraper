@@ -96,7 +96,7 @@ Policy: ORM-canonical names win for the first three — `models.py:104` gets `in
 
 ---
 
-### Task 1: Alembic scaffolding (async env, settings-driven URL) [ ]
+### Task 1: Alembic scaffolding (async env, settings-driven URL) [IMPLEMENTED]
 
 **Files:**
 - Modify: `backend/requirements.txt`
@@ -218,7 +218,25 @@ git commit -m "feat(backend): add alembic scaffolding (async env, settings-drive
 
 ---
 
-### Task 2: Baseline migration `0001` + index alignment `0002` [ ]
+### Task 2: Baseline migration `0001` + index alignment `0002` [BLOCKED — 0002 defective on existing DBs, see below]
+
+> **BLOCKED 2026-11-08 (coder):** The Context table's index-drift analysis is factually wrong for 2 of the
+> 3 renames. Because the old `init_db()` ran `Base.metadata.create_all` on every boot, every existing DB
+> (dev CT verified 2026-11-08, prod VPS by extension) already carries the ORM-canonical names
+> `ix_push_subscriptions_user_id` and `ix_login_events_user_id` **alongside** the legacy names
+> `ix_push_subscriptions_user` / `idx_login_events_user_id` (duplicates: `create_all` made the canonical
+> indexes from the models' pre-existing `index=True`, the raw SQL added the legacy names). Verified live:
+> dev DB `pg_indexes` shows both pairs. Consequence: `0002`'s
+> `ALTER INDEX ... RENAME TO ix_push_subscriptions_user_id` (and `idx_login_events_user_id →
+> ix_login_events_user_id`) aborts with `relation ... already exists` during the stamp-then-upgrade
+> bootstrap → backend startup fails on deploy (Verification step 1/5 cannot pass).
+> Only the third rename (`idx_login_events_logged_in_at`) is safe (target did not exist — model gained
+> `index=True` only in this plan). `0001` + the `models.py` change are reconciled and verified
+> (structural diff vs dev DB: cols/con empty; idx shows exactly the 3 legacy names) and committed.
+> **Candidate fix (needs Human decision, not implemented):** in `0002` DROP the legacy duplicates
+> (`DROP INDEX IF EXISTS ix_push_subscriptions_user / idx_login_events_user_id`) instead of renaming,
+> keep the logged_in_at rename. Diff evidence: `docs/scratch/dev_idx.txt` / `fresh_idx.txt` (gitignored,
+> kept until resolution). Scratch DB dropped, `0002` NOT committed.
 
 **Depends on:** Task 1
 
