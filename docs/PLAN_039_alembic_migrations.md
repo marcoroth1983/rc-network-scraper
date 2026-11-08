@@ -71,6 +71,31 @@ Policy: ORM-canonical names win for the first three — `models.py:104` gets `in
 
 ---
 
+## Execution Environment (deviation, 2026-11-08)
+
+**All `docker compose`, `psql`, `alembic`, and `pytest` commands in Tasks 1–4 and Verification run on the homelab dev CT** (host `webdev`, `192.168.2.183`, project dir `/opt/rcn-scraper`) — not on the local Windows machine, whose Docker Desktop/WSL2 is broken (BIOS virtualization disabled after a RAM swap / CMOS reset). Command-host deviation only; no scope change. Verified 2026-11-08: CT reachable, rcn stack running, `rcscout` superuser, `listings` = 8018 rows, sentinel `is_outdated` present, `rcscout_test` created.
+
+- **SSH prefix for one-off commands:**
+  ```bash
+  ssh -o BatchMode=yes deploy@192.168.2.183 \
+    "cd /opt/rcn-scraper && docker compose -f docker-compose.yml -f docker-compose.ct.yml --env-file .env exec -T db psql -U rcscout -d rcscout -Atc '<sql>'"
+  ```
+  For one-off containers use `run --rm --no-deps backend <cmd>` instead of `exec backend ...` (keeps WIP code off the live services).
+- **File sync local → CT** (same excludes as `deploy.sh`, but WITHOUT the compose-up step — the running dev stack is not touched during Tasks 1–2):
+  ```bash
+  tar czf - --exclude=.git --exclude=node_modules --exclude=dist --exclude=.next --exclude=coverage . \
+    | ssh -o BatchMode=yes deploy@192.168.2.183 "tar xzf - -C /opt/rcn-scraper"
+  ```
+- **File sync CT → local** (generated files only — alembic scaffold, `0001`):
+  ```bash
+  ssh -o BatchMode=yes deploy@192.168.2.183 "cd /opt/rcn-scraper && tar czf - backend/alembic backend/alembic.ini" | tar xzf -
+  ```
+  Every remote command batch must be preceded by an up-sync; generated files are pulled back and committed locally, so the next up-sync is a no-op for them.
+- The Task 2 Step 6 reference DB ("real dev DB") is the CT's `rcscout`; the scratch DB `rcscout_fresh` is created there too.
+- The CT hosts other projects' containers (immo-calculator, d2x-control-plane, mfc-bussard, todolist, vibe-trading) — only project-scoped compose commands inside `/opt/rcn-scraper`; no global docker operations; no `deploy.sh` during Tasks 1–2 (it would bounce the live stack).
+
+---
+
 ### Task 1: Alembic scaffolding (async env, settings-driven URL) [ ]
 
 **Files:**
@@ -592,61 +617,49 @@ git commit -m "test(backend): rebuild test schema via alembic upgrade; add drift
 
 ## Verification
 
-All commands run from the repo root. Frontend tests are out of scope (8 pre-existing failures tracked in `backlog.md`).
+Runs per the **Execution Environment** section: everything on the homelab dev CT via SSH — only `./deploy.sh` and the tar sync run locally. Frontend tests are out of scope (8 pre-existing failures tracked in `backlog.md`).
 
 ```bash
+CT="ssh -o BatchMode=yes deploy@192.168.2.183"
+CC() { $CT "cd /opt/rcn-scraper && docker compose -f docker-compose.yml -f docker-compose.ct.yml --env-file .env $1"; }
+
 # 0. Capture pre-migration baselines — BEFORE the first boot of the new backend
 #    (a post-migration snapshot could not prove data survived the migration)
-docker compose exec db psql -U rcscout -d rcscout -tc "SELECT COUNT(*) FROM listings;"
-docker compose exec db psql -U rcscout -d rcscout -tc "SELECT COUNT(*) FROM llm_models;"
-ssh -o BatchMode=yes deploy@192.168.2.183 \
-  "cd /opt/rcn-scraper && docker compose -f docker-compose.yml -f docker-compose.ct.yml --env-file .env exec -T db psql -U rcscout -d rcscout -tc 'SELECT COUNT(*) FROM listings;'"
+CC "exec -T db psql -U rcscout -d rcscout -tc 'SELECT COUNT(*) FROM listings;'"
+CC "exec -T db psql -U rcscout -d rcscout -tc 'SELECT COUNT(*) FROM llm_models;'"
 
-# 1. Boot local dev (pre-Alembic DB → stamp path)
-docker compose up --build -d
-docker compose logs backend 2>&1 | grep -iE "stamping|alembic|upgrade"
+# 1. Deploy the new backend to the dev CT (existing PLAN_010 path: build + up + health)
+./deploy.sh
+#    expect: "healthy: http://192.168.2.183:4200/"
+CC "logs backend" 2>&1 | grep -iE "stamping|alembic|upgrade"
 #    expect: "Pre-Alembic database detected — stamping 0001 + upgrade (schema current)"
 
 # 2. Chain state + idempotent re-boot
-docker compose exec backend alembic current          # expect: 0002 (head)
-docker compose restart backend                       # boots clean, no migration errors
-docker compose logs --since 1m backend 2>&1 | grep -iE "error|traceback" || echo OK
+CC "exec -T backend alembic current"                 # expect: 0002 (head)
+CC "restart backend"                                 # boots clean, no migration errors
+sleep 10 && CC "logs --since 1m backend" 2>&1 | grep -iE "error|traceback" || echo OK
 
-# 3. Full backend suite
-docker compose exec backend pytest tests/ -v
+# 3. Full backend suite (running container is the new image after the deploy)
+CC "exec -T backend pytest tests/ -v"
 #    expect: all green, incl. the rewritten drift guard + analysis-column tests
 
-# 4. Data intact on local dev DB
-docker compose exec db psql -U rcscout -d rcscout -tc "SELECT COUNT(*) FROM listings;"
-docker compose exec db psql -U rcscout -d rcscout -tc "SELECT COUNT(*) FROM llm_models;"
+# 4. Data intact
+CC "exec -T db psql -U rcscout -d rcscout -tc 'SELECT COUNT(*) FROM listings;'"
+CC "exec -T db psql -U rcscout -d rcscout -tc 'SELECT COUNT(*) FROM llm_models;'"
 #    counts unchanged vs the step-0 baseline
 
-# 5. Deploy dev CT on homelab (existing PLAN_010 schema — deploy.sh untouched)
-./deploy.sh
-#    expect: "healthy: http://192.168.2.183:4200/"
-
-ssh -o BatchMode=yes deploy@192.168.2.183 \
-  "cd /opt/rcn-scraper && docker compose -f docker-compose.yml -f docker-compose.ct.yml --env-file .env exec backend alembic current"
-#    expect: 0002 (head)
-
-ssh -o BatchMode=yes deploy@192.168.2.183 \
-  "cd /opt/rcn-scraper && docker compose -f docker-compose.yml -f docker-compose.ct.yml --env-file .env logs backend 2>&1 | grep -i 'stamping'"
-#    expect: "Pre-Alembic database detected — stamping 0001 + upgrade (schema current)"
-#    + CT listings count unchanged vs the step-0 baseline
-
-# Index convergence on the CT (0002 ran for real there via stamp-at-0001):
-ssh -o BatchMode=yes deploy@192.168.2.183 \
-  "cd /opt/rcn-scraper && docker compose -f docker-compose.yml -f docker-compose.ct.yml --env-file .env exec -T db psql -U rcscout -d rcscout -Atc \"SELECT indexname FROM pg_indexes WHERE tablename IN ('push_subscriptions','login_events') ORDER BY 1\""
+# 5. Index convergence (0002 ran for real on the CT via stamp-at-0001)
+CC "exec -T db psql -U rcscout -d rcscout -Atc \"SELECT indexname FROM pg_indexes WHERE tablename IN ('push_subscriptions','login_events') ORDER BY 1\""
 #    expect canonical names only: ix_push_subscriptions_user_id, ix_login_events_user_id,
 #    ix_login_events_logged_in_at — no ix_push_subscriptions_user / idx_login_events_*
 
-# 6. Fresh-database path (scratch DB, full chain from zero)
-docker compose exec db psql -U rcscout -c "DROP DATABASE IF EXISTS rcscout_fresh; CREATE DATABASE rcscout_fresh;"
-docker compose exec -e TEST_DATABASE_URL=postgresql+asyncpg://rcscout:rcscout_dev@db:5432/rcscout_fresh backend alembic upgrade head
-docker compose exec db psql -U rcscout -d rcscout_fresh -Atc "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY 1"
+# 6. Fresh-database path (scratch DB on the CT, full chain from zero)
+CC "exec -T db psql -U rcscout -c 'DROP DATABASE IF EXISTS rcscout_fresh; CREATE DATABASE rcscout_fresh;'"
+CC "run --rm --no-deps -e TEST_DATABASE_URL=postgresql+asyncpg://rcscout:rcscout_dev@db:5432/rcscout_fresh backend alembic upgrade head"
+CC "exec -T db psql -U rcscout -d rcscout_fresh -Atc 'SELECT tablename FROM pg_tables WHERE schemaname=\"public\" ORDER BY 1'"
 #    expect exactly 12 rows: the 9 ORM tables + llm_models + user_notification_prefs
 #    (the 2 non-ORM tables) + alembic_version
-docker compose exec db psql -U rcscout -c "DROP DATABASE IF EXISTS rcscout_fresh;"
+CC "exec -T db psql -U rcscout -c 'DROP DATABASE IF EXISTS rcscout_fresh;'"
 ```
 
 **Prod (out of scope, for the record):** next release boot stamps the VPS DB at `0001` and upgrades — `0002`'s index renames run as DDL (sentinel present). No manual step. Risk window: if prod were ever behind on the old ALTER chain, stamping would skip the missing columns — the sentinel check routes such a DB to the upgrade path, which fails loudly instead of silently mis-stamping.
