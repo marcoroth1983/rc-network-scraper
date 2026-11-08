@@ -6,7 +6,7 @@
 
 **Goal:** Replace the ad-hoc `init_db()` ALTER TABLE pile (run on every backend boot) with a proper Alembic migration chain; schema changes reach dev/prod DBs as versioned, reviewable SQL.
 
-**Architecture:** Alembic (async template) lives in `backend/alembic/`, URL resolved from app settings (`TEST_DATABASE_URL` override for tests — honored identically by `env.py` and the `init_db()` runner). A single baseline migration `0001` captures today's full schema (ORM tables via autogenerate + the 4 raw-SQL objects hand-added), `0002` aligns legacy index names. `app/db.py:init_db()` becomes a thin runner: pre-Alembic databases are stamped at **`0001`** (not head) and then upgraded, so `0002`'s index renames actually execute and every environment converges on canonical index names; fresh databases run `upgrade head` directly. Owner promotion preserved. `main.py:lifespan` keeps calling `init_db()` — deploy.sh and all compose files stay untouched.
+**Architecture:** Alembic (async template) lives in `backend/alembic/`, URL resolved from app settings (`TEST_DATABASE_URL` override for tests — honored identically by `env.py` and the `init_db()` runner). A single baseline migration `0001` captures today's full schema (ORM tables via autogenerate + the 4 raw-SQL objects hand-added), `0002` removes the two redundant legacy duplicate indexes and renames the one legacy index without a canonical counterpart. `app/db.py:init_db()` becomes a thin runner: pre-Alembic databases are stamped at **`0001`** (not head) and then upgraded, so `0002`'s index cleanup actually executes and every environment converges on canonical index names; fresh databases run `upgrade head` directly. Owner promotion preserved. `main.py:lifespan` keeps calling `init_db()` — deploy.sh and all compose files stay untouched.
 
 **Tech Stack:** Alembic ≥1.14 (async env), SQLAlchemy 2 async, PostgreSQL 16, FastAPI lifespan.
 
@@ -36,15 +36,16 @@
 
 **ORM tables (9, `models.py` — grep `__tablename__`):** `listings`, `plz_geodata`, `intl_geodata`, `users`, `login_events`, `saved_searches`, `search_notifications`, `user_favorites`, `push_subscriptions`.
 
-**Known index-name drift between DB reality and ORM autogenerate** (init_db used custom names; ORM `index=True` generates `ix_<table>_<col>`):
-| DB today (init_db) | ORM autogenerate would create |
-|---|---|
-| `ix_push_subscriptions_user` (`db.py:278-281`) | `ix_push_subscriptions_user_id` |
-| `idx_login_events_user_id` (`db.py:305-308`) | `ix_login_events_user_id` (model `user_id` has `index=True`) |
-| `idx_login_events_logged_in_at` (`db.py:299-302`) | nothing (`logged_in_at` has no `index=True`) |
-| `ix_user_favorites_user_id` (`db.py:138-140`) | nothing (`user_id` is the composite PK's leading column) |
+**Known index-name drift between DB reality and ORM autogenerate** — corrected 2026-11-08 (verified live on the dev CT via `docs/scratch/dev_idx.txt` vs `fresh_idx.txt`; the original analysis below this note wrongly assumed the canonical names were absent from existing DBs): the old `init_db()` ran `Base.metadata.create_all` on every boot, so every existing DB carries the ORM-canonical indexes (from the models' pre-existing `index=True`) **and** the raw-SQL legacy duplicates beside them:
 
-Policy: ORM-canonical names win for the first three — `models.py:104` gets `index=True` on `logged_in_at`, and migration `0002` renames the legacy indexes on existing DBs (`ALTER INDEX IF EXISTS ... RENAME TO ...` — idempotent no-op on fresh DBs). The bootstrap stamps pre-Alembic DBs at `0001` and then upgrades, so `0002` really runs there. `ix_user_favorites_user_id` is kept as-is (DB truth) — mirrored into the baseline and excluded from the drift guard.
+| Index on existing DBs today (both names coexist unless noted) | Origin |
+|---|---|
+| `ix_push_subscriptions_user_id` + duplicate `ix_push_subscriptions_user` (`db.py:278-281`) | create_all (ORM `index=True`) + raw SQL duplicate |
+| `ix_login_events_user_id` + duplicate `idx_login_events_user_id` (`db.py:305-308`) | create_all (ORM `index=True`) + raw SQL duplicate |
+| `idx_login_events_logged_in_at` only (`db.py:299-302`) — **no** canonical counterpart (`logged_in_at` had no `index=True` pre-PLAN-039) | raw SQL only |
+| `ix_user_favorites_user_id` (`db.py:138-140`) — raw-SQL index on the ORM table; composite PK does not cover it by name; no ORM counterpart | raw SQL only |
+
+Policy: canonical names win. Migration `0002` **drops** the two redundant legacy duplicates (`DROP INDEX IF EXISTS` — identical btree definitions on the same columns, zero capability loss) and **renames** `idx_login_events_logged_in_at` to `ix_login_events_logged_in_at` (safe: target did not exist on existing DBs; `models.py` gains `index=True` on `logged_in_at` in this plan). A pure rename of the first two would abort with `relation ... already exists` during the stamp-then-upgrade bootstrap. `0002` is a no-op on fresh databases (0001 already created the canonical names). The bootstrap stamps pre-Alembic DBs at `0001` and then upgrades, so `0002` really runs there. `ix_user_favorites_user_id` is kept as-is (DB truth) — mirrored into the baseline and excluded from the drift guard.
 
 **Test DB:** tests run inside the dev container against `rcscout_test` (`TEST_DATABASE_URL`, default `postgresql+asyncpg://rcscout:rcscout_dev@db:5432/rcscout_test`, `conftest.py:25-28`). Command per `CLAUDE.md`: `docker compose exec backend pytest tests/ -v`. Test DB was created manually once (limitation doc); it already exists.
 
@@ -218,25 +219,14 @@ git commit -m "feat(backend): add alembic scaffolding (async env, settings-drive
 
 ---
 
-### Task 2: Baseline migration `0001` + index alignment `0002` [BLOCKED — 0002 defective on existing DBs, see below]
+### Task 2: Baseline migration `0001` + index alignment `0002` [IMPLEMENTED]
 
-> **BLOCKED 2026-11-08 (coder):** The Context table's index-drift analysis is factually wrong for 2 of the
-> 3 renames. Because the old `init_db()` ran `Base.metadata.create_all` on every boot, every existing DB
-> (dev CT verified 2026-11-08, prod VPS by extension) already carries the ORM-canonical names
-> `ix_push_subscriptions_user_id` and `ix_login_events_user_id` **alongside** the legacy names
-> `ix_push_subscriptions_user` / `idx_login_events_user_id` (duplicates: `create_all` made the canonical
-> indexes from the models' pre-existing `index=True`, the raw SQL added the legacy names). Verified live:
-> dev DB `pg_indexes` shows both pairs. Consequence: `0002`'s
-> `ALTER INDEX ... RENAME TO ix_push_subscriptions_user_id` (and `idx_login_events_user_id →
-> ix_login_events_user_id`) aborts with `relation ... already exists` during the stamp-then-upgrade
-> bootstrap → backend startup fails on deploy (Verification step 1/5 cannot pass).
-> Only the third rename (`idx_login_events_logged_in_at`) is safe (target did not exist — model gained
-> `index=True` only in this plan). `0001` + the `models.py` change are reconciled and verified
-> (structural diff vs dev DB: cols/con empty; idx shows exactly the 3 legacy names) and committed.
-> **Candidate fix (needs Human decision, not implemented):** in `0002` DROP the legacy duplicates
-> (`DROP INDEX IF EXISTS ix_push_subscriptions_user / idx_login_events_user_id`) instead of renaming,
-> keep the logged_in_at rename. Diff evidence: `docs/scratch/dev_idx.txt` / `fresh_idx.txt` (gitignored,
-> kept until resolution). Scratch DB dropped, `0002` NOT committed.
+> **Resolution note 2026-11-08:** the originally planned `0002` (pure renames) was found defective during
+> the Step 6 reconciliation — the dev DB already carries the canonical `create_all` index names alongside
+> the legacy duplicates, so renames would abort with `relation ... already exists`. Corrected to
+> DROP-legacy-duplicates + rename `idx_login_events_logged_in_at` (details in the corrected Context table
+> and Step 5 block above). Re-verified: cols/con diffs empty; idx diff = exactly the 3 dev-only legacy
+> extras. Scratch DB dropped; scratch diff files removed.
 
 **Depends on:** Task 1
 
@@ -327,24 +317,28 @@ Content (after the auto header; `down_revision = "0001"`):
 
 ```python
 def upgrade() -> None:
-    # Pre-Alembic databases carry init_db's custom index names. Rename them to the
-    # ORM-canonical autogenerate names so every environment converges on one scheme.
-    # No-op on fresh databases (0001 already created the canonical names).
-    for old, new in [
-        ("ix_push_subscriptions_user", "ix_push_subscriptions_user_id"),
-        ("idx_login_events_user_id", "ix_login_events_user_id"),
-        ("idx_login_events_logged_in_at", "ix_login_events_logged_in_at"),
-    ]:
-        op.execute(f"ALTER INDEX IF EXISTS {old} RENAME TO {new}")
+    # Pre-Alembic databases carry BOTH the canonical create_all indexes (ORM
+    # index=True names, created on every boot by the old init_db's create_all)
+    # AND the raw-SQL duplicates on the same columns (verified 2026-11-08 on the
+    # dev CT: ix_push_subscriptions_user_id + ix_push_subscriptions_user BOTH exist,
+    # same for ix_login_events_user_id / idx_login_events_user_id).
+    # 0002 therefore: drop the redundant legacy duplicates (identical btree
+    # definitions — zero capability loss, one less write overhead) and rename the
+    # single legacy index that has no canonical counterpart (logged_in_at had no
+    # index=True pre-PLAN-039). No-op on fresh databases.
+    op.execute("DROP INDEX IF EXISTS ix_push_subscriptions_user")
+    op.execute("DROP INDEX IF EXISTS idx_login_events_user_id")
+    op.execute("ALTER INDEX IF EXISTS idx_login_events_logged_in_at "
+               "RENAME TO ix_login_events_logged_in_at")
 
 
 def downgrade() -> None:
-    for old, new in [
-        ("ix_push_subscriptions_user", "ix_push_subscriptions_user_id"),
-        ("idx_login_events_user_id", "ix_login_events_user_id"),
-        ("idx_login_events_logged_in_at", "ix_login_events_logged_in_at"),
-    ]:
-        op.execute(f"ALTER INDEX IF EXISTS {new} RENAME TO {old}")
+    op.execute("CREATE INDEX IF NOT EXISTS ix_push_subscriptions_user "
+               "ON push_subscriptions (user_id)")
+    op.execute("CREATE INDEX IF NOT EXISTS idx_login_events_user_id "
+               "ON login_events (user_id)")
+    op.execute("ALTER INDEX IF EXISTS ix_login_events_logged_in_at "
+               "RENAME TO idx_login_events_logged_in_at")
 ```
 
 **Step 6: Reconciliation loop — upgrade scratch DB and structurally diff against real dev DB**
@@ -384,7 +378,7 @@ git commit -m "feat(backend): baseline schema migration 0001 + legacy index alig
 
 ---
 
-### Task 3: Replace `init_db()` with the Alembic runner; delete PLAN-021 block [ ]
+### Task 3: Replace `init_db()` with the Alembic runner; delete PLAN-021 block [IMPLEMENTED]
 
 **Depends on:** Task 2
 
@@ -518,7 +512,7 @@ git commit -m "feat(backend): replace init_db DDL pile with alembic upgrade runn
 
 ---
 
-### Task 4: Test harness — build schema via Alembic; drift guard replaces the ALTER guard [ ]
+### Task 4: Test harness — build schema via Alembic; drift guard replaces the ALTER guard [IMPLEMENTED]
 
 **Depends on:** Task 3
 
