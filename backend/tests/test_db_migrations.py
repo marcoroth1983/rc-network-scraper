@@ -9,6 +9,7 @@ import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from app.models import Base
+from sqlalchemy import inspect
 
 pytestmark = pytest.mark.integration
 
@@ -23,6 +24,33 @@ _HAND_MANAGED_COLUMNS = {
     ("user_favorites", "last_known_scraped_at"),
 }
 _HAND_MANAGED_INDEXES = {"ix_user_favorites_user_id"}
+
+# The hand-managed raw-SQL tables are invisible to compare_metadata (table-level
+# filter above) — their exact column sets are asserted directly by
+# test_raw_sql_tables_have_exact_columns instead.
+_RAW_SQL_TABLE_COLUMNS = {
+    "llm_models": {
+        "model_id",
+        "position",
+        "context_length",
+        "created_upstream",
+        "added_at",
+        "last_refresh_at",
+        "consecutive_failures",
+        "disabled_until",
+        "last_error",
+        "is_active",
+    },
+    "user_notification_prefs": {
+        "user_id",
+        "new_search_results",
+        "fav_sold",
+        "fav_price",
+        "fav_deleted",
+        "web_push_enabled",
+        "updated_at",
+    },
+}
 
 
 def _include_object(obj, name, type_, reflected, compare_to):
@@ -48,3 +76,31 @@ async def test_upgrade_head_leaves_no_model_drift(test_engine):
         diffs = await conn.run_sync(_diff)
 
     assert diffs == [], f"Schema drift between models and migrations: {diffs}"
+
+
+@pytest.mark.asyncio
+async def test_raw_sql_tables_have_exact_columns(test_engine):
+    """Structural assertions for the hand-managed raw-SQL tables.
+
+    The table-level exclusion in _include_object makes llm_models and
+    user_notification_prefs invisible to compare_metadata — a regression
+    removing e.g. llm_models.is_active (read by model_cascade on every
+    cascade load) would otherwise stay green here.
+    """
+
+    def _column_sets(sync_conn):
+        insp = inspect(sync_conn)
+        return {
+            table: {col["name"] for col in insp.get_columns(table)}
+            for table in _RAW_SQL_TABLE_COLUMNS
+        }
+
+    async with test_engine.connect() as conn:
+        actual = await conn.run_sync(_column_sets)
+
+    for table, expected in _RAW_SQL_TABLE_COLUMNS.items():
+        assert actual[table] == expected, (
+            f"Column drift on raw-SQL table {table}: "
+            f"missing={sorted(expected - actual[table])}, "
+            f"unexpected={sorted(actual[table] - expected)}"
+        )

@@ -39,6 +39,15 @@ async def test_engine(test_db_url: str):
     """Create a single async engine for the entire test session."""
     engine = create_async_engine(test_db_url, echo=False)
 
+    # Misfire guard — this fixture drops the entire schema, so refuse to run
+    # against anything whose database name does not look like a test DB.
+    db_name = test_db_url.rsplit("/", 1)[-1].split("?", 1)[0]
+    if "test" not in db_name:
+        pytest.exit(
+            f"refusing to DROP SCHEMA on non-test database: {db_name}",
+            returncode=1,
+        )
+
     # Rebuild the schema exclusively from the Alembic chain — the same path prod
     # takes. No create_all, no mirrored ALTERs.
     async with engine.begin() as conn:
