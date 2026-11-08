@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import sys
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
@@ -60,11 +61,17 @@ async def init_db() -> None:
     Bootstrap for pre-Alembic databases (local dev, homelab dev CT, prod VPS):
     those were fully migrated by the historical init_db() ALTER chain on every
     boot, so the first boot on this code stamps them at 0001 and upgrades.
-    The sentinel check (listings.is_outdated — newest historical column,
-    PLAN-024) proves the ALTER chain completed; a database without it takes
-    the normal upgrade path, which fails loudly on existing tables rather
-    than mis-stamping.
+    The sentinel check requires BOTH listings.is_outdated (PLAN-024) AND
+    user_notification_prefs.web_push_enabled (PLAN-027, the newest object of
+    the raw-SQL chain) — together they prove the chain ran to completion
+    through PLAN-027. A database without both takes the normal upgrade path,
+    which fails loudly on existing tables rather than mis-stamping.
     """
+    if os.environ.get("TEST_DATABASE_URL") and "pytest" not in sys.modules:
+        logger.warning(
+            "TEST_DATABASE_URL set outside pytest — migrations will target %s",
+            _resolved_database_url(),
+        )
     probe_engine = create_async_engine(_resolved_database_url())
     try:
         async with probe_engine.connect() as conn:
@@ -72,12 +79,15 @@ async def init_db() -> None:
                 await conn.execute(text("SELECT to_regclass('alembic_version') IS NOT NULL"))
             ).scalar_one())
             if not has_version_table:
-                sentinel = (
+                sentinel_count = (
                     await conn.execute(text(
-                        "SELECT 1 FROM information_schema.columns "
-                        "WHERE table_name = 'listings' AND column_name = 'is_outdated'"
+                        "SELECT COUNT(*) FROM information_schema.columns "
+                        "WHERE (table_name = 'listings' AND column_name = 'is_outdated') "
+                        "OR (table_name = 'user_notification_prefs' "
+                        "AND column_name = 'web_push_enabled')"
                     ))
-                ).scalar_one_or_none()
+                ).scalar_one()
+                sentinel = sentinel_count == 2
 
         if has_version_table:
             await asyncio.to_thread(_upgrade_head)
