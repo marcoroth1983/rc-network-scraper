@@ -716,7 +716,7 @@ CC "exec -T db psql -U rcscout -c 'DROP DATABASE IF EXISTS rcscout_fresh;'"
 
 ---
 
-### Task 5: Doc updates + ticket closure [ ] — **GATED: run only after successful Verification and Human confirmation of the announcement**
+### Task 5: Doc updates + ticket closure [DONE] — **GATED: run only after successful Verification and Human confirmation of the announcement**
 
 **Files:**
 - Modify: `docs/architektur.md` (Tech Stack table + new section "Database Migrations (Alembic)")

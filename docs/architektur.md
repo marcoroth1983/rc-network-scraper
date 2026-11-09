@@ -12,6 +12,7 @@
 | Scraping | httpx + BeautifulSoup4 |
 | Database | PostgreSQL 16 (dev and prod, via Docker) |
 | ORM | SQLAlchemy (async) |
+| Migrations | Alembic (async env, run at startup via lifespan) |
 | Geodata | `plz_geodata` DB table (seeded once from CSV) |
 | Frontend (PWA) | React 18+ with TypeScript, Vite, Tailwind CSS |
 | Admin Console | React 19, Vite 8, TypeScript, Tailwind CSS 3, shadcn/ui, Recharts, lucide-react |
@@ -138,3 +139,14 @@ rc-markt-scout/
 Subscriptions live in `push_subscriptions` (multi-device, `ON DELETE CASCADE` on the user). Per-user opt-in is `user_notification_prefs.web_push_enabled`, served via `GET/PUT /api/notifications/preferences` (the single source of truth). The frontend uses `vite-plugin-pwa` in `injectManifest` mode with a custom `src/sw.ts` (built to `dist/sw.js`, served `Cache-Control: no-cache` by `nginx.conf`) handling `push` + `notificationclick` (with an open-redirect-safe URL guard) and a `SKIP_WAITING` message. The frontend fetches the VAPID public key at runtime from `GET /api/notifications/vapid-public-key` (no build-time arg). `index.html` is also served no-cache so redeploys are discovered.
 
 Telegram was fully removed in PLAN-027 (modules, routes, settings, the `telegram_link_tokens` table, and the `users.telegram_chat_id`/`telegram_linked_at` columns).
+
+## Database Migrations (Alembic)
+
+Schema changes go through versioned migrations in `backend/alembic/versions/` — not through boot-time DDL. Baseline `0001` captures the full schema including the raw-SQL-managed objects (`llm_models`, `user_notification_prefs`, the `user_favorites` snapshot columns); `0002` converges legacy index names (drops the redundant `create_all` duplicates, renames the `logged_in_at` index).
+
+- On startup, `app/db.py:init_db()` runs `alembic upgrade head` inside the FastAPI lifespan; a failed migration aborts the boot (loud instead of silent drift).
+- Pre-Alembic databases are auto-detected (sentinel triple `listings.is_outdated` + `user_notification_prefs.web_push_enabled` + `login_events.user_id`) and stamped at `0001`, then upgraded — no manual step on existing environments.
+- Drift guard: `tests/test_db_migrations.py` fails whenever `models.py` changes without a migration; the raw-SQL tables' exact structure (columns, types, indexes, prefs FK cascade) is asserted there too.
+- Alembic replaces the ORM `create_all` path entirely; geodata seeding stays manual (`python -m app.seed_plz`, `python -m app.seed_intl`).
+- Owner role promotion stays boot-time — user rows only exist after the first OAuth login.
+- `alembic downgrade base` drops all tables as real DDL — downgrades are for scratch/test databases only, never against a real database.

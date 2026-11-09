@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **Datenbank-Schema über Alembic:** Schema-Änderungen laufen nicht mehr als `ALTER TABLE`-Sammlung beim jedem Start, sondern über eine versionierte Alembic-Migrationskette. Bestehende Datenbanken werden beim ersten Start automatisch übernommen, frische bauen die Kette von Null auf. Fehlgeschlagene Migrationen stoppen den Start laut, statt still weiterzulaufen (PLAN-039).
+
 ## [2.11.0] - 2026-08-10
 
 ### Fixed

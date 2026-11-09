@@ -99,3 +99,19 @@ item via `get_item()` before analysis (future improvement).
 - The backend `/api/admin/*` endpoints (`backend/app/api/admin.py`) remain and are authenticated via RS256/JWKS JWT (PLAN-036 cockpit dual-auth) over the private `d2x-internal` Docker network.
 - `COCKPIT_AUTH_ENABLED: "true"` and `COCKPIT_JWKS_URL` are set in `docker-compose.prod.yml`; the cookie break-glass path is preserved for future use.
 - Production deploys only `db`, `backend`, and `nginx`.
+
+---
+
+## PLAN-021 boot-time model_type normalization removed (PLAN-039)
+
+**What:** The boot-time `model_type`/`model_subtype` normalization block (lowercasing, vocabulary clamping) that ran on every startup since PLAN-021 was deleted together with the old `init_db()` DDL pile. Residual dirty values in the listings table are not re-clamped on boot anymore.
+
+**Why:** Months of boot runs already normalized the data; the PLAN-038 strict LLM schema writes normalized values. A one-shot data migration for hypothetical residue is not worth the chain complexity at single-user scale.
+
+---
+
+## Alembic stamp bootstrap — residual risks (PLAN-039)
+
+**What:** (a) Rolling back to a pre-PLAN-039 backend image after the stamp bootstrap recreates the legacy duplicate indexes (`ix_push_subscriptions_user`, `idx_login_events_*`) via the old `init_db()` raw SQL, and they persist (cosmetic — identical btree definitions; the next boot of the new code sits at head, so `0002` never re-cleans them). (b) The stamp bootstrap is not concurrency-safe — single-instance deployment assumption; a pg advisory lock is only needed at scale-out. (c) `alembic downgrade base` drops all tables as real DDL — on stamped databases (stamp ≠ applied 0001) that means data loss; downgrades are never to be run against `rcscout`.
+
+**Why:** All three are accepted at hobby scale: single replica, single owner, downgrades are a scratch/test operation only.
