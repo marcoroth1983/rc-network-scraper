@@ -303,7 +303,6 @@ describe('ModalRouting — case 11: nested card uses original background', () =>
       hash: '',
       state: null,
       key: '',
-      unstable_mask: undefined,
     };
 
     render(

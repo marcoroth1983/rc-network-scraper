@@ -177,7 +177,6 @@ describe('ListingCard', () => {
         hash: '',
         state: null,
         key: 'listings',
-        unstable_mask: undefined,
       };
 
       renderCardWithLocation(listingsLocation);

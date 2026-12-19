@@ -55,7 +55,6 @@ describe('FavoriteCard', () => {
         hash: '',
         state: null,
         key: 'fav',
-        unstable_mask: undefined,
       };
 
       render(
