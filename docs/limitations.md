@@ -12,14 +12,6 @@ Conscious deviations from the target vision, with justifications.
 
 ---
 
-## POST /api/scrape is synchronous (blocking)
-
-**What:** The `POST /api/scrape` endpoint blocks the HTTP connection until the full scrape completes. For `max_pages=2` with 1s rate limiting and ~20 listings per page, this is 40+ seconds.
-
-**Why:** Async background execution (FastAPI `BackgroundTasks`, job queue) is deferred to a later plan. For single-user local use this is acceptable.
-
----
-
 ## Docker ports shifted due to host conflicts
 
 **What:** The Docker Compose port mappings use non-standard ports:

@@ -1,42 +1,48 @@
 # RC-Markt Scout — Architecture
 
 > **Scope:** Personal hobby project, invite-only. Multiple authenticated users via
-> Google SSO with an admin approval whitelist (no public signup). VPS deployment is
-> private (firewall/VPN restricted to the owner). Roles: `member` and `admin`.
+> Google SSO with an admin approval whitelist (no public signup). Public HTTPS
+> deployment at `rcn-scout.d2x-labs.de` behind Traefik; all business routes require
+> an approved session. Roles: `member` and `admin`.
+>
+> **Platform conformance:** `follows d2x-platform v0.1; deviations: PostgreSQL 16 (upgrade to 17 tracked), 2-container shape (backend + separate nginx), prod backup policy not yet documented`.
 
 ## Tech Stack
 
 | Layer | Technology |
 |-------|-----------|
 | Backend | Python 3.12+, FastAPI |
-| Scraping | httpx + BeautifulSoup4 |
+| Scraping | httpx + BeautifulSoup4 + lxml (rc-network.de + eBay Browse API) |
 | Database | PostgreSQL 16 (dev and prod, via Docker) |
 | ORM | SQLAlchemy (async) |
 | Migrations | Alembic (async env, run at startup via lifespan) |
 | Geodata | `plz_geodata` DB table (seeded once from CSV) |
-| Frontend (PWA) | React 18+ with TypeScript, Vite, Tailwind CSS |
-| Admin Console | React 19, Vite 8, TypeScript, Tailwind CSS 3, shadcn/ui, Recharts, lucide-react |
-| Deployment | VPS, private access only |
+| Frontend (PWA) | React 19, TypeScript, Vite 8, Tailwind CSS 3, `vite-plugin-pwa` |
+| Admin / Analytics | Central `d2x-control-plane` cockpit (`admin.d2x-labs.de`) calling `/api/admin/*` via RS256/JWKS JWT (standalone admin SPA retired in PLAN-037) |
+| Deployment | VPS behind Traefik + Let's Encrypt (`rcn-scout.d2x-labs.de`) |
 
 ## Project Structure
 
 ```
-rc-markt-scout/
+rcn-scraper/
 ├── backend/
+│   ├── alembic/                 # Versioned DB migrations (async env)
 │   ├── app/
-│   │   ├── main.py              # FastAPI app entry
-│   │   ├── config.py            # Settings
-│   │   ├── models.py            # DB models
-│   │   ├── scraper/
-│   │   │   ├── crawler.py       # Page traversal, URL collection
-│   │   │   └── parser.py        # Detail page extraction
-│   │   ├── geo/
-│   │   │   └── distance.py      # Haversine calculation
-│   │   ├── seed_plz.py            # One-time PLZ CSV → DB import
-│   │   ├── api/
-│   │   │   ├── routes.py        # REST endpoints
-│   │   │   └── schemas.py       # Pydantic models
-│   │   └── db.py                # Database connection
+│   │   ├── main.py              # FastAPI app entry + lifespan (Alembic, scheduler, push)
+│   │   ├── config.py            # Pydantic settings
+│   │   ├── models.py            # SQLAlchemy ORM models
+│   │   ├── db.py                # Async engine/session + Alembic startup runner
+│   │   ├── security.py          # JWT session helpers + auth utilities
+│   │   ├── cockpit_auth.py      # RS256/JWKS verifier for d2x-control-plane cockpit
+│   │   ├── scrape_runner.py     # Background scrape job runner + in-memory log
+│   │   ├── seed_plz.py          # One-time DE PLZ CSV → DB import
+│   │   ├── seed_intl.py         # International PLZ seed
+│   │   ├── analysis/            # OpenRouter LLM extractor + model cascade + vocabulary
+│   │   ├── api/                 # routes.py, auth.py, admin.py, notifications.py, deps.py, schemas.py
+│   │   ├── geo/                 # Haversine distance + PLZ/Nominatim lookup
+│   │   ├── notifications/       # Notification registry, WebPushPlugin, fav_sweep, prefs
+│   │   ├── scraper/             # rc-network crawler/parser + eBay client/orchestrator
+│   │   └── services/            # Domain helpers (matcher, etc.)
 │   ├── data/
 │   │   └── plz_de.csv           # German PLZ geodata
 │   ├── requirements.txt
@@ -44,33 +50,35 @@ rc-markt-scout/
 ├── frontend/
 │   ├── src/
 │   │   ├── App.tsx
-│   │   ├── components/
-│   │   │   ├── ListingCard.tsx
-│   │   │   ├── ListingDetail.tsx
-│   │   │   ├── SearchBar.tsx
-│   │   │   └── FilterPanel.tsx
-│   │   ├── hooks/
-│   │   │   └── useListings.ts
+│   │   ├── sw.ts                # Custom Service Worker (Web Push + precache)
+│   │   ├── api/                 # Fetch-based API client modules
+│   │   ├── components/          # Cards, modals, filter bar, prompts
+│   │   ├── hooks/               # Auth, listings, push hooks
+│   │   ├── notifications/       # Web Push subscription helpers
+│   │   ├── pages/               # Browse, Detail, Profile, Login pages
 │   │   ├── types/
-│   │   │   └── listing.ts
-│   │   └── api/
-│   │       └── client.ts
+│   │   └── utils/
 │   ├── package.json
 │   └── vite.config.ts
-├── docs/
-└── README.md
+├── docs/                        # Project docs + docs/agents/ + docs/archive/
+├── .scratch/                    # Local Markdown issue tracker
+├── AGENTS.md                    # Canonical repo guide & document registry
+└── CLAUDE.md                    # Claude entry point (points to AGENTS.md)
 ```
 
 ## API Endpoints
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/listings` | List listings with filters (distance, price, search, sort, category) |
-| GET | `/api/listings/{id}` | Single listing detail |
-| GET | `/api/categories` | All 7 categories with listing counts |
-| POST | `/api/scrape` | Trigger a scrape run (admin) |
-| GET | `/api/scrape/status` | Current scrape job status |
-| GET | `/api/geo/plz/{plz}` | Resolve PLZ to coordinates |
+All business endpoints require an approved user session (`get_current_user`); `/api/admin/*` requires `require_admin` (cookie session or cockpit RS256/JWKS JWT); `/api/auth/*` handles login/session lifecycle.
+
+| Area | Endpoints |
+|------|-----------|
+| Listings | `GET /api/listings`, `GET /api/listings/by-author`, `GET /api/listings/{id}`, `GET /api/listings/{id}/comparables`, `PATCH /api/listings/{id}/sold`, `PATCH /api/listings/{id}/favorite` |
+| Categories & Geo | `GET /api/categories`, `GET /api/geo/plz/{plz}` |
+| Scrape | `POST /api/scrape` (202 async trigger, `get_current_user`), `GET /api/scrape/status`, `GET /api/scrape/log` |
+| Favorites & Searches | `GET /api/favorites`, `GET/POST /api/searches`, `POST /api/searches/mark-viewed`, `PUT/PATCH/DELETE /api/searches/{id}` |
+| Notifications (Web Push) | `GET /api/notifications/vapid-public-key`, `GET/POST /api/notifications/subscriptions`, `DELETE /api/notifications/subscriptions/{id}`, `GET/PUT /api/notifications/preferences` |
+| Auth | `GET /api/auth/google`, `GET /api/auth/google/callback`, `GET /api/auth/me`, `POST /api/auth/logout` |
+| Admin (`/api/admin/*`) | `GET /users`, `PATCH /users/{id}/approval`, `DELETE /users/{id}`, `GET /users/{id}/stats`, `GET /metrics/summary`, `GET /metrics/timeseries`, `GET /llm-models`, `POST /llm-models/refresh` |
 
 ### Query Parameters for `GET /api/listings`
 
@@ -100,9 +108,9 @@ rc-markt-scout/
 
 ## Frontend Patterns
 
-- Single-page app with React Router
-- Client-side PLZ stored in localStorage
-- API calls via fetch/axios with React Query for caching
+- Single-page PWA with React Router v7
+- Client-side PLZ and UI preferences stored in localStorage
+- API calls via native `fetch` (`src/api/`) and custom React hooks (`src/hooks/`)
 - Responsive card grid layout (mobile-first)
 - Auth-gated SPA — unauthenticated users hit `/login` (Google SSO redirect); the `useAuth` hook gates all routes
 - Admin functions are accessed via the central **d2x-control-plane cockpit** (`admin.d2x-labs.de`) — the PWA does not expose `/admin` or `/admin/users` (removed PLAN-034; standalone SPA retired PLAN-037)
@@ -118,15 +126,16 @@ rc-markt-scout/
 ## Test Strategy
 
 - **Backend:** pytest (async), focused on parser (known HTML fixtures), geo calculations, and the admin API. Admin tests use the `admin_client` fixture (seeds an `admin` role, yields `(client, admin_id)`) and `authenticated_client` (member role). No live external requests.
-- **Frontend:** Vitest + React Testing Library for component tests. **Vitest globals are NOT enabled** — every test imports them explicitly (`import { describe, it, expect, vi } from 'vitest'`).
+- **Frontend:** Vitest + React Testing Library for component tests. Import Vitest utilities explicitly (`import { describe, it, expect, vi } from 'vitest'`) — `frontend/vite.config.ts` currently still sets `test.globals: true` (alignment tracked in `.scratch/repo-maintenance/issues/05-frontend-test-failures-and-ci.md`).
 - **Integration:** Scraper tests against saved HTML snapshots (no live requests in CI).
 
 ## Deployment (VPS)
 
-- Docker Compose: backend + frontend (nginx) + PostgreSQL
-- Cron job or background task for periodic scraping
-- **Private access only** — no public exposure, firewall/VPN restricted to owner
-- No auth layer needed (single user behind network restriction)
+- Docker Compose (`docker-compose.prod.yml`): `db` (PostgreSQL 16) + `backend` (FastAPI/uvicorn) + `nginx` (serves built PWA + proxies `/api/*` to backend).
+- In-process APScheduler runs periodic scrape, LLM analysis, and favorites sweep jobs.
+- Public HTTPS via Traefik + Let's Encrypt at `rcn-scout.d2x-labs.de`; access is protected by Google OAuth2 + `is_approved` whitelist.
+- Backend and DB sit on the private `default` network (never exposed directly); `backend` also joins `d2x-internal` so the central `d2x-control-plane` cockpit can reach `/api/admin/*`.
+- Releases deploy via GitHub Actions (`.github/workflows/deploy.yml`) on published GitHub Releases, pinning both images to the short commit SHA (`IMAGE_TAG`).
 
 ## Ähnliche Inserate (Vergleichs-Popup)
 

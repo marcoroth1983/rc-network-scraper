@@ -1,53 +1,13 @@
 # RC-Markt Scout
 
-Personal hobby project — scrapes RC airplane listings from rc-network.de, enriches with geodata, displays in a Kleinanzeigen-style UI with distance filtering.
+> Every implementing Agent — native or proxy worker — reads the target repository's root `AGENTS.md` and every readable document registered in `## Repository document registry`, plus the applicable design system, before the first edit, whatever the ticket. A registered document that is missing or unreadable is a setup error; fix it before editing.
 
-## Key Facts
+Canonical repository guide, document registry, and agent skill configuration live in `AGENTS.md`.
 
-- **Single owner** — Google-SSO login, role-based admin (`role="admin"`), no multi-tenancy
-- **Admin API accepts two auth paths:** cookie session (break-glass) or cockpit RS256 assertion (server-to-server, PLAN-036)
-- **VPS deployment is private** — firewall/VPN restricted to the owner only
-- **Keep it simple** — no enterprise patterns, no over-engineering
-- Docs are the source of truth: `docs/definition.md`, `docs/architektur.md`
+## Quick Reference
 
-## Tech Stack
-
-- Backend: Python 3.12+, FastAPI, SQLAlchemy (async)
-- Database: PostgreSQL 16 (Docker, dev and prod)
-- Scraping: httpx + BeautifulSoup4
-- Geodata: `plz_geodata` DB table (seeded from CSV, not loaded in-memory)
-- Frontend: React 18+, TypeScript, Vite, Tailwind CSS
-
-## VPS Access (Staging)
-
-```bash
-# SSH
-ssh -i ~/.ssh/id_netcup_mro deploy@152.53.238.3
-
-# Logs
-ssh -i ~/.ssh/id_netcup_mro deploy@152.53.238.3 \
-  "docker compose -f /opt/rcn-scout/docker-compose.prod.yml logs --tail=150 backend"
-
-# Container status
-ssh -i ~/.ssh/id_netcup_mro deploy@152.53.238.3 "docker ps"
-```
-
-Full infrastructure reference (all servers, SSH keys, domains): `D:\DEVELOPMENT\_workplace_AI\INFRASTRUCTURE.md`
-
-> If SSH times out: fail2ban may have banned the current IP. Unban via Netcup SCP Console
-> (https://www.servercontrolpanel.de) or run `sudo fail2ban-client set sshd unbanip <ip>` on the VPS.
-
-## Development
-
-```bash
-docker compose up --build -d      # Start PostgreSQL + backend
-docker compose exec backend pytest tests/ -v  # Run tests
-```
-
-## Guidelines
-
-- Auth layers exist: Google-SSO for users, role-based admin (`role="admin"`), cockpit RS256 for server-to-server admin calls
-- Prefer simple solutions over configurable/extensible ones
-- Rate-limit scraping (min 500ms between requests)
-- Tests use saved HTML fixtures, no live requests
-- Frontend tests import all Vitest globals explicitly: `import { describe, it, expect, vi } from 'vitest'` (globals are NOT enabled in vitest config)
+- **Invite-only hobby project:** Google-SSO login with admin approval whitelist (`role="member"` / `role="admin"`), public HTTPS at `rcn-scout.d2x-labs.de` behind Traefik.
+- **Admin API dual-auth:** cookie session (break-glass) or d2x-control-plane cockpit RS256/JWKS assertion over `d2x-internal` (PLAN-036/037).
+- **Stack:** Python 3.12+ / FastAPI / SQLAlchemy async / Alembic / PostgreSQL 16; React 19 / TypeScript / Vite 8 / Tailwind CSS 3 PWA.
+- **Local tests:** `docker compose exec backend pytest tests/ -v` (backend) and `cd frontend && npx vitest run` (frontend; import Vitest utilities explicitly).
+- **Issue tracker:** Local Markdown under `.scratch/` (see `docs/agents/issue-tracker.md`).

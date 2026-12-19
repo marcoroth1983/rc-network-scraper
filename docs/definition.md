@@ -16,7 +16,7 @@ Browsing rc-network.de "Biete" forums is tedious: listings don't show location i
 
 ## Target User
 
-The project owner — a single RC model enthusiast looking for used RC equipment within a reasonable travel distance.
+The project owner and a small invite-only group of approved RC model enthusiasts looking for used RC equipment within a reasonable travel distance.
 
 ## Components
 
@@ -75,9 +75,9 @@ The project owner — a single RC model enthusiast looking for used RC equipment
 
 ## Scope Boundaries
 
-- **In scope:** All 7 "Biete" category subforums on rc-network.de
-- **Out of scope:** Other rc-network.de sections (e.g. "Suche"), other marketplaces, user accounts/auth on our side, buying/messaging through our app
-- **Scraping ethics:** Respect robots.txt, rate-limit requests, cache aggressively, include User-Agent identification
+- **In scope:** All 7 "Biete" category subforums on rc-network.de, secondary eBay Browse API used listings (PLAN-023), LLM attribute extraction & comparables, invite-only Google SSO user accounts with saved searches/favorites/Web Push.
+- **Out of scope:** Other rc-network.de sections (e.g. "Suche"), public self-signup, buying/messaging through our app.
+- **Scraping ethics:** Respect robots.txt, rate-limit requests, cache aggressively, include User-Agent identification.
 
 ## Entities
 
