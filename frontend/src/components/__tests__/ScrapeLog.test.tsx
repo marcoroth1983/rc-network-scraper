@@ -3,9 +3,34 @@ import userEvent from '@testing-library/user-event';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import ScrapeLog from '../ScrapeLog';
 import * as client from '../../api/client';
+import { useAuth } from '../../hooks/useAuth';
+
+vi.mock('../../hooks/useAuth', () => ({
+  useAuth: vi.fn(),
+}));
+
+const mockAdminAuth = {
+  user: { id: 1, email: 'admin@example.com', name: 'Admin', role: 'admin' as const },
+  loading: false,
+  logout: vi.fn(),
+  reloadUser: vi.fn(),
+};
 
 describe('ScrapeLog', () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(useAuth).mockReturnValue(mockAdminAuth);
+  });
+
+  it('renders nothing for non-admin users', () => {
+    vi.mocked(useAuth).mockReturnValue({
+      ...mockAdminAuth,
+      user: { id: 2, email: 'member@example.com', name: 'Member', role: 'member' },
+    });
+    vi.spyOn(client, 'getScrapeLog').mockResolvedValue([]);
+    const { container } = render(<ScrapeLog />);
+    expect(container.firstChild).toBeNull();
+  });
 
   it('renders clock icon button', () => {
     vi.spyOn(client, 'getScrapeLog').mockResolvedValue([]);

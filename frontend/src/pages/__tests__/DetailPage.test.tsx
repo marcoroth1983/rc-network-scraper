@@ -340,33 +340,27 @@ describe('DetailPage — case 15: author listings split', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Case 16 — desktop layout class smoke-test
+// Case 16 — responsive hero row layout smoke-test
 // ---------------------------------------------------------------------------
-describe('DetailPage — case 16: desktop 3-column layout', () => {
+describe('DetailPage — case 16: responsive hero row layout', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
-  it('3-column grid container has lg:grid-cols-12 class at 1280px viewport', async () => {
+  it('renders responsive sm:flex-row hero layout with sm:w-2/5 image column', async () => {
     vi.clearAllMocks();
     vi.mocked(client.getListing).mockResolvedValue({ ...baseListing });
     vi.mocked(client.getListingsByAuthor).mockResolvedValue([]);
     vi.mocked(client.getComparables).mockResolvedValue({ count: 0, listings: [] });
 
-    Object.defineProperty(window, 'innerWidth', {
-      writable: true,
-      configurable: true,
-      value: 1280,
-    });
-    window.dispatchEvent(new Event('resize'));
-
     renderDetailPage();
     await waitForListing();
 
-    // The plan specifies a grid div with class containing "lg:grid-cols-12"
-    const gridContainer = document.querySelector('.lg\\:grid-cols-12');
-    expect(gridContainer).toBeTruthy();
+    const heroRow = document.querySelector('.sm\\:flex-row');
+    const imageCol = document.querySelector('.sm\\:w-2\\/5');
+    expect(heroRow).toBeTruthy();
+    expect(imageCol).toBeTruthy();
   });
 });
 

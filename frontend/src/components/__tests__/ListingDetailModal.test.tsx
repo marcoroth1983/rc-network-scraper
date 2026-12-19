@@ -77,7 +77,7 @@ describe('ListingDetailModal — case 3: close via navigate(-1)', () => {
 
     expect(screen.getByRole('dialog')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: /schließen/i }));
+    fireEvent.keyDown(window, { key: 'Escape' });
 
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull();
@@ -128,7 +128,7 @@ describe('ListingDetailModal — case 4: direct-hit close', () => {
     // Modal should be visible
     expect(screen.getByRole('dialog')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: /schließen/i }));
+    fireEvent.keyDown(window, { key: 'Escape' });
 
     await waitFor(() => {
       expect(router.state.location.pathname).toBe('/');
