@@ -37,6 +37,7 @@ export default defineConfig({
     }),
   ],
   server: {
+    allowedHosts: ['rcn.stage.d2x-labs.de'],
     proxy: {
       '/api': {
         target: process.env.API_PROXY_TARGET ?? 'http://localhost:8002',
