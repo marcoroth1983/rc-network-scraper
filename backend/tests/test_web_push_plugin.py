@@ -105,6 +105,62 @@ async def test_helper_refuses_unsafe_stored_endpoint(monkeypatch, db_user, db_se
     assert calls == []
 
 
+def test_public_push_session_blocks_private_ip_resolution(monkeypatch):
+    """Transport guard must reject non-public resolved IPs even on allowlisted hosts."""
+    import requests
+    from app.notifications import web_push_plugin as mod
+
+    monkeypatch.setattr(
+        mod.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(mod.socket.AF_INET, mod.socket.SOCK_STREAM, 6, "", ("172.18.0.5", 443))],
+    )
+    called = False
+    def fake_super_send(self, req, **kw):
+        nonlocal called
+        called = True
+        return MagicMock(status_code=201)
+    monkeypatch.setattr(requests.Session, "send", fake_super_send)
+
+    sess = mod._PublicPushSession()
+    prep = sess.prepare_request(requests.Request("POST", "https://fcm.googleapis.com/fcm/send/abc"))
+    with pytest.raises(ValueError, match="non-public IP"):
+        sess.send(prep)
+    assert called is False
+
+
+def test_public_push_session_disables_redirects_for_public_ip(monkeypatch):
+    """Transport guard must permit global IPs and force allow_redirects=False."""
+    import requests
+    from app.notifications import web_push_plugin as mod
+
+    monkeypatch.setattr(
+        mod.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(mod.socket.AF_INET, mod.socket.SOCK_STREAM, 6, "", ("142.250.185.10", 443))],
+    )
+    captured_kwargs: dict = {}
+    def fake_super_send(self, req, **kw):
+        captured_kwargs.update(kw)
+        return MagicMock(status_code=201)
+    monkeypatch.setattr(requests.Session, "send", fake_super_send)
+
+    sess = mod._PublicPushSession()
+    prep = sess.prepare_request(requests.Request("POST", "https://fcm.googleapis.com/fcm/send/abc"))
+    sess.send(prep, allow_redirects=True)
+    assert captured_kwargs["allow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_send_passes_public_push_session_to_webpush(monkeypatch, seeded_user_with_subs):
+    from app.notifications import web_push_plugin as mod
+    calls: list[dict] = []
+    monkeypatch.setattr(mod, "webpush", lambda **kw: calls.append(kw))
+    await send_web_push_to_user(seeded_user_with_subs.user_id, {"title": "t", "body": "b"})
+    assert calls
+    assert all(isinstance(kw.get("requests_session"), mod._PublicPushSession) for kw in calls)
+
+
 @pytest.mark.asyncio
 async def test_helper_deletes_subscription_on_410_gone(monkeypatch, seeded_user_with_subs, db_session):
     from app.notifications import web_push_plugin as mod

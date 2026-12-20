@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
+import socket
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+import requests
 from pywebpush import WebPushException, webpush
 from sqlalchemy import text
 
@@ -54,6 +57,26 @@ def validate_web_push_endpoint(endpoint: str) -> str:
     raise ValueError("Web Push endpoint host is not an allowed public push service")
 
 
+class _PublicPushSession(requests.Session):
+    """Outbound requests.Session that disables redirects and blocks non-public IPs."""
+
+    def send(self, request, **kwargs):  # type: ignore[override]
+        url = request.url or ""
+        validate_web_push_endpoint(url)
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        port = parsed.port or 443
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        if not infos:
+            raise ValueError(f"Web Push host did not resolve: {host}")
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if not ip.is_global:
+                raise ValueError(f"Web Push host resolved to non-public IP: {ip}")
+        kwargs["allow_redirects"] = False
+        return super().send(request, **kwargs)
+
+
 @dataclass(frozen=True)
 class _Subscription:
     id: int
@@ -87,33 +110,37 @@ async def send_web_push_to_user(user_id: int, payload: dict) -> bool:
     data = json.dumps(payload)
     succeeded_ids: list[int] = []
     stale_ids: list[int] = []
-    for sub in subs:
-        try:
-            validate_web_push_endpoint(sub.endpoint)
-        except ValueError as exc:
-            logger.warning("web_push: refusing unsafe stored endpoint sub_id=%d: %s", sub.id, exc)
-            continue
-        try:
-            await asyncio.to_thread(
-                webpush,
-                subscription_info={
-                    "endpoint": sub.endpoint,
-                    "keys": {"p256dh": sub.p256dh, "auth": sub.auth},
-                },
-                data=data,
-                vapid_private_key=settings.VAPID_PRIVATE_KEY,
-                vapid_claims={"sub": settings.VAPID_SUBJECT},
-                ttl=_PUSH_TTL_SECONDS,
-                headers=_PUSH_HEADERS,
-            )
-            succeeded_ids.append(sub.id)
-        except WebPushException as exc:
-            status = getattr(exc.response, "status_code", None) if exc.response else None
-            if status in (404, 410):
-                stale_ids.append(sub.id)
-                logger.info("web_push: stale subscription id=%d (status=%s) — removing", sub.id, status)
-            else:
-                logger.warning("web_push: send failed sub_id=%d status=%s err=%s", sub.id, status, exc)
+    with _PublicPushSession() as push_session:
+        for sub in subs:
+            try:
+                validate_web_push_endpoint(sub.endpoint)
+            except ValueError as exc:
+                logger.warning("web_push: refusing unsafe stored endpoint sub_id=%d: %s", sub.id, exc)
+                continue
+            try:
+                await asyncio.to_thread(
+                    webpush,
+                    subscription_info={
+                        "endpoint": sub.endpoint,
+                        "keys": {"p256dh": sub.p256dh, "auth": sub.auth},
+                    },
+                    data=data,
+                    vapid_private_key=settings.VAPID_PRIVATE_KEY,
+                    vapid_claims={"sub": settings.VAPID_SUBJECT},
+                    ttl=_PUSH_TTL_SECONDS,
+                    headers=_PUSH_HEADERS,
+                    requests_session=push_session,
+                )
+                succeeded_ids.append(sub.id)
+            except WebPushException as exc:
+                status = getattr(exc.response, "status_code", None) if exc.response else None
+                if status in (404, 410):
+                    stale_ids.append(sub.id)
+                    logger.info("web_push: stale subscription id=%d (status=%s) — removing", sub.id, status)
+                else:
+                    logger.warning("web_push: send failed sub_id=%d status=%s err=%s", sub.id, status, exc)
+            except ValueError as exc:
+                logger.warning("web_push: blocked outbound push sub_id=%d: %s", sub.id, exc)
 
     if stale_ids:
         async with AsyncSessionLocal() as session:
