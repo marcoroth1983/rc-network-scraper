@@ -1,0 +1,17 @@
+# Direct runtime dependencies for rcn-scraper backend.
+# Compiled into pinned backend/requirements.txt for Python 3.12 (linux/amd64) via:
+#   uv pip compile backend/requirements.in --python-version 3.12 --python-platform x86_64-unknown-linux-gnu -o backend/requirements.txt
+fastapi>=0.115
+uvicorn[standard]>=0.30
+sqlalchemy[asyncio]>=2.0,<2.1
+alembic>=1.14
+asyncpg>=0.29
+httpx>=0.27
+beautifulsoup4>=4.12
+lxml>=5.0
+pydantic-settings>=2.0
+python-dateutil>=2.9,<3
+apscheduler>=3.10,<4
+PyJWT>=2.8.0
+openai>=1.40,<3
+pywebpush>=2.0
