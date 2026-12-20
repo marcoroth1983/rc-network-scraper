@@ -55,7 +55,9 @@ docker compose exec backend pytest tests/ -v # Run backend tests
 
 ## UI & design rules
 
-Undecided — `docs/design.md` does not exist yet (the PWA has user-facing UI, so `OFF — no UI` is not applicable). Before any user-facing UI change, run `d2x-labs-design-system` in extract-then-confirm mode with the Human to produce `docs/design.md` and replace this line with `design system: docs/design.md` (tracked in `.scratch/repo-maintenance/issues/03-design-system-and-glossary.md`).
+design system: docs/design.md
+
+UI changes must conform to `docs/design.md` (Aurora Dark tokens, component patterns, z-index layers). Changes to tokens or components must update `docs/design.md` in the same change. Mockups are optional for this personal hobby PWA (see `docs/design.md` → Mockups).
 
 ## Agent skills
 
@@ -92,4 +94,4 @@ See the root `## UI & design rules` declaration.
 
 ### Domain vocabulary
 
-- `REPO_GLOSSARY.md` — single-context domain glossary *missing — setup error*
+- `REPO_GLOSSARY.md` — single-context domain glossary *registered*
