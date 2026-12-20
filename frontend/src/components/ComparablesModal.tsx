@@ -19,12 +19,13 @@ export default function ComparablesModal({ data, anchorRef, onClose }: Props) {
     const POPOVER_WIDTH = Math.min(640, window.innerWidth - 32);
     const POPOVER_MAX_H = window.innerHeight * 0.6;
     const spaceBelow = window.innerHeight - rect.bottom - 8;
-    const top = spaceBelow >= POPOVER_MAX_H
-      ? rect.bottom + window.scrollY + 6
-      : rect.top + window.scrollY - POPOVER_MAX_H - 6;
-    const left = Math.min(
-      rect.left + window.scrollX,
-      window.innerWidth + window.scrollX - POPOVER_WIDTH - 16,
+    const rawTop = spaceBelow >= POPOVER_MAX_H
+      ? rect.bottom + 6
+      : rect.top - POPOVER_MAX_H - 6;
+    const top = Math.max(8, rawTop);
+    const left = Math.max(
+      16,
+      Math.min(rect.left, window.innerWidth - POPOVER_WIDTH - 16),
     );
     setPopoverStyle({ top, left, width: POPOVER_WIDTH });
   }, [anchorRef, data]);

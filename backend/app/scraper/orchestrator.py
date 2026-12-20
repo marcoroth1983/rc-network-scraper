@@ -62,7 +62,8 @@ def _parse_price_numeric(price: str | None) -> float | None:
         return None
     try:
         val = float(cleaned)
-        return val if val > 0 else None
+        # Numeric(10, 2) max is 99,999,999.99; reject implausible / phone-number values
+        return val if 0 < val < 10_000_000 else None
     except ValueError:
         return None
 

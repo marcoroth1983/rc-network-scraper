@@ -55,6 +55,10 @@ from app.scraper.orchestrator import _parse_price_numeric
         ("1 000", 1000.0),
         ("1 000,-", 1000.0),
         ("1 000 oder 2 000", 1000.0),
+        # Implausible / phone-number values that would overflow Numeric(10, 2)
+        ("01711234567", None),
+        ("10000000", None),
+        ("999999999", None),
     ],
 )
 def test_parse_price_numeric(price: str | None, expected: float | None) -> None:

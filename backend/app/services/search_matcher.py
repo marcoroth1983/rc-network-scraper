@@ -35,17 +35,17 @@ async def check_new_matches(
     total_matches = 0
 
     for saved_search in active_searches:
-        async with session.begin_nested():
-            try:
+        try:
+            async with session.begin_nested():
                 matched = await _match_search(session, saved_search, new_ids)
                 total_matches += matched
-            except Exception:
-                logger.exception(
-                    "Matcher failed for saved search id=%d — skipping",
-                    saved_search.id,
-                )
-        # Commit after each search so successful ones are persisted even if a later one fails
-        await session.commit()
+            # Commit after each search so successful ones are persisted even if a later one fails
+            await session.commit()
+        except Exception:
+            logger.exception(
+                "Matcher failed for saved search id=%d — skipping",
+                saved_search.id,
+            )
 
     return total_matches
 
@@ -59,12 +59,20 @@ async def _match_search(
 
     Returns the number of new notification rows inserted.
     """
-    # Build SQL query: WHERE id IN (new_ids) + text filter clauses + optional category filter
+    # Build SQL query: WHERE id IN (new_ids) + text filter clauses + saved criteria
     stmt = select(Listing).where(Listing.id.in_(new_ids))
+    if saved_search.only_sold:
+        stmt = stmt.where(Listing.is_sold.is_(True))
+    else:
+        stmt = stmt.where(Listing.is_sold.is_(False))
     for clause in build_text_filter(saved_search.search):
         stmt = stmt.where(clause)
     if saved_search.category:
         stmt = stmt.where(Listing.category == saved_search.category)
+    if saved_search.price_min is not None:
+        stmt = stmt.where(Listing.price_numeric >= saved_search.price_min)
+    if saved_search.price_max is not None:
+        stmt = stmt.where(Listing.price_numeric <= saved_search.price_max)
 
     candidates_result = await session.execute(stmt)
     candidates = list(candidates_result.scalars().all())

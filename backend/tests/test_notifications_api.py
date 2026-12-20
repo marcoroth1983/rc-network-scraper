@@ -41,7 +41,7 @@ async def test_post_subscription_creates_row(authenticated_client):
 
 @pytest.mark.asyncio
 async def test_post_subscription_upserts_existing_endpoint(authenticated_client):
-    body = {"endpoint": "https://fcm/abc", "keys": {"p256dh": "P", "auth": "A"}}
+    body = {"endpoint": "https://fcm.googleapis.com/abc-upsert", "keys": {"p256dh": "P", "auth": "A"}}
     a = await authenticated_client.post("/api/notifications/subscriptions", json=body)
     b = await authenticated_client.post(
         "/api/notifications/subscriptions", json={**body, "device_label": "renamed"},
@@ -52,15 +52,33 @@ async def test_post_subscription_upserts_existing_endpoint(authenticated_client)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bad_endpoint", [
+    "http://fcm.googleapis.com/abc",
+    "https://127.0.0.1/push",
+    "https://[::1]/push",
+    "https://localhost/push",
+    "https://backend:8000/api/admin/users",
+    "https://service.internal/hook",
+    "https://user:pass@fcm.googleapis.com/abc",
+])
+async def test_post_subscription_rejects_unsafe_endpoints(authenticated_client, bad_endpoint):
+    r = await authenticated_client.post(
+        "/api/notifications/subscriptions",
+        json={"endpoint": bad_endpoint, "keys": {"p256dh": "P", "auth": "A"}},
+    )
+    assert r.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_get_subscriptions_returns_only_owned(authenticated_client, other_user_with_sub):
     await authenticated_client.post(
         "/api/notifications/subscriptions",
-        json={"endpoint": "https://fcm/owned", "keys": {"p256dh": "P", "auth": "A"}},
+        json={"endpoint": "https://fcm.googleapis.com/owned", "keys": {"p256dh": "P", "auth": "A"}},
     )
     r = await authenticated_client.get("/api/notifications/subscriptions")
     assert r.status_code == 200
     endpoints = [s["endpoint"] for s in r.json()]
-    assert "https://fcm/owned" in endpoints
+    assert "https://fcm.googleapis.com/owned" in endpoints
     assert "https://other-user-endpoint" not in endpoints
 
 
@@ -68,7 +86,7 @@ async def test_get_subscriptions_returns_only_owned(authenticated_client, other_
 async def test_delete_subscription_removes_row(authenticated_client):
     create = await authenticated_client.post(
         "/api/notifications/subscriptions",
-        json={"endpoint": "https://fcm/x", "keys": {"p256dh": "P", "auth": "A"}},
+        json={"endpoint": "https://fcm.googleapis.com/x", "keys": {"p256dh": "P", "auth": "A"}},
     )
     sub_id = create.json()["id"]
     r = await authenticated_client.delete(f"/api/notifications/subscriptions/{sub_id}")

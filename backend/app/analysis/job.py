@@ -61,7 +61,7 @@ async def run_analysis_job() -> None:
             "attributes": result.attributes,
             "shipping_available": result.shipping_available,
         }
-        if result.price_euros is not None:
+        if result.price_euros is not None and 0 < result.price_euros < 10_000_000:
             update_vals["price_numeric"] = result.price_euros
 
         async with AsyncSessionLocal() as session:

@@ -260,20 +260,31 @@ export default function DetailPage() {
 
   useEffect(() => {
     if (!id) return;
+    let cancelled = false;
     setLoading(true);
     setError(null);
     setAuthorListings([]);
     getListing(Number(id))
       .then((data) => {
+        if (cancelled) return;
         setListing(data);
         setLoading(false);
-        return getListingsByAuthor(data.author, data.id);
+        void getListingsByAuthor(data.author, data.id)
+          .then((items) => {
+            if (!cancelled) setAuthorListings(items);
+          })
+          .catch(() => {
+            // Secondary author-listings fetch failure must not wipe the loaded listing.
+          });
       })
-      .then(setAuthorListings)
       .catch((err: Error) => {
+        if (cancelled) return;
         setError(err.message);
         setLoading(false);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [id]);
 
   // Prefetch comparables count on mount so the button badge is populated immediately.

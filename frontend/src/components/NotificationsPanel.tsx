@@ -13,7 +13,7 @@ const cardStyle: React.CSSProperties = {
 };
 
 export function NotificationsPanel() {
-  const { state, supported, subscribe } = useWebPushSubscription();
+  const { state, supported, subscribe, unsubscribeCurrent } = useWebPushSubscription();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [subs, setSubs] = useState<PushSubscriptionDto[]>([]);
@@ -37,7 +37,16 @@ export function NotificationsPanel() {
   }, [state.status, reloadSubs, reloadPrefs]);
 
   const handleDelete = (id: number) => {
-    void notificationsApi.deleteSubscription(id).then(reloadSubs);
+    setError(null);
+    const target = subs.find((s) => s.id === id);
+    const isCurrentDevice =
+      state.status === 'granted-subscribed' && target?.endpoint === state.endpoint;
+    const action = isCurrentDevice
+      ? unsubscribeCurrent()
+      : notificationsApi.deleteSubscription(id);
+    void action
+      .then(() => reloadSubs())
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Fehler'));
   };
 
   const handleTogglePush = (value: boolean) => {
