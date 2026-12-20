@@ -107,3 +107,11 @@ item via `get_item()` before analysis (future improvement).
 **What:** (a) Rolling back to a pre-PLAN-039 backend image after the stamp bootstrap recreates the legacy duplicate indexes (`ix_push_subscriptions_user`, `idx_login_events_*`) via the old `init_db()` raw SQL, and they persist (cosmetic — identical btree definitions; the next boot of the new code sits at head, so `0002` never re-cleans them). (b) The stamp bootstrap is not concurrency-safe — single-instance deployment assumption; a pg advisory lock is only needed at scale-out. (c) `alembic downgrade base` drops all tables as real DDL — on stamped databases (stamp ≠ applied 0001) that means data loss; downgrades are never to be run against `rcscout`.
 
 **Why:** All three are accepted at hobby scale: single replica, single owner, downgrades are a scratch/test operation only.
+
+---
+
+## Web Push SSRF guard — DNS-rebinding TOCTOU accepted for allowlisted gateways
+
+**What:** `_PublicPushSession` (`backend/app/notifications/web_push_plugin.py`) validates every Web Push endpoint against a strict HTTPS allowlist of official browser push gateways (`fcm.googleapis.com`, `updates.push.services.mozilla.com`, `*.push.apple.com`, `*.push.services.mozilla.com`, `*.notify.windows.com`), disables redirects (`allow_redirects=False`), and rejects non-global IPs via `socket.getaddrinfo()` before `requests.Session.send()`. It does not pin the resolved IP directly onto `urllib3`'s TCP socket (theoretical DNS-rebinding TOCTOU between preflight resolution and connect).
+
+**Why:** Exploiting this would require compromised DNS for Google/Apple/Mozilla/Microsoft push gateways or compromised local container DNS, plus matching TLS certificates. Custom `urllib3` socket pinning or a dedicated egress proxy is unnecessary complexity for an invite-only hobby project (Human decision 2026-12-20).
