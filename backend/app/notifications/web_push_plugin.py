@@ -17,6 +17,13 @@ from app.notifications.base import MatchResult, NotificationPlugin
 
 logger = logging.getLogger(__name__)
 
+# Web Push delivery tuning. ttl=0 (pywebpush default) tells the push service to
+# deliver instantly or discard — a sleeping device (Android Doze) never receives
+# it. A 24h TTL lets FCM buffer and deliver on wake; high urgency asks FCM to
+# wake the device promptly for these user-facing notifications.
+_PUSH_TTL_SECONDS = 86400
+_PUSH_HEADERS = {"Urgency": "high"}
+
 
 @dataclass(frozen=True)
 class _Subscription:
@@ -62,6 +69,8 @@ async def send_web_push_to_user(user_id: int, payload: dict) -> bool:
                 data=data,
                 vapid_private_key=settings.VAPID_PRIVATE_KEY,
                 vapid_claims={"sub": settings.VAPID_SUBJECT},
+                ttl=_PUSH_TTL_SECONDS,
+                headers=_PUSH_HEADERS,
             )
             succeeded_ids.append(sub.id)
         except WebPushException as exc:

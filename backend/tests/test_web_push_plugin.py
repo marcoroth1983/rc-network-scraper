@@ -69,6 +69,24 @@ async def test_send_calls_webpush_for_each_subscription(monkeypatch, seeded_user
 
 
 @pytest.mark.asyncio
+async def test_send_passes_ttl_and_urgency_to_webpush(monkeypatch, seeded_user_with_subs):
+    """Pushes must carry a non-zero TTL + high urgency so a sleeping device
+    receives them on wake (ttl=0 -> FCM drops while the device is in Doze)."""
+    from app.notifications import web_push_plugin as mod
+    monkeypatch.setattr(
+        mod.prefs_module, "get_prefs",
+        AsyncMock(return_value=MagicMock(web_push_enabled=True, new_search_results=True)),
+    )
+    calls: list[dict] = []
+    monkeypatch.setattr(mod, "webpush", lambda **kw: calls.append(kw))
+    await WebPushPlugin().send(_match(seeded_user_with_subs.user_id))
+    assert calls, "webpush was not called"
+    for kw in calls:
+        assert kw["ttl"] == 86400
+        assert kw["headers"] == {"Urgency": "high"}
+
+
+@pytest.mark.asyncio
 async def test_helper_deletes_subscription_on_410_gone(monkeypatch, seeded_user_with_subs, db_session):
     from app.notifications import web_push_plugin as mod
     response = MagicMock(status_code=410)
