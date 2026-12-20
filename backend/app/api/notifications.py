@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import ipaddress
 from datetime import datetime
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
+
+from app.notifications.web_push_plugin import validate_web_push_endpoint
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,23 +34,7 @@ class CreateSubscriptionDto(BaseModel):
     @field_validator("endpoint")
     @classmethod
     def _validate_endpoint(cls, v: str) -> str:
-        parsed = urlparse(v)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise ValueError("Web Push endpoint must be an https:// URL with a hostname")
-        if parsed.username or parsed.password:
-            raise ValueError("Web Push endpoint must not contain credentials")
-        host = parsed.hostname.lower().rstrip(".")
-        if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
-            raise ValueError("Web Push endpoint must be a public host")
-        try:
-            ipaddress.ip_address(host)
-            raise ValueError("Web Push endpoint must not be an IP address")
-        except ValueError as exc:
-            if "IP address" in str(exc):
-                raise
-        if "." not in host:
-            raise ValueError("Web Push endpoint must use a fully qualified public hostname")
-        return v
+        return validate_web_push_endpoint(v)
 
 
 class PushSubscriptionDto(BaseModel):

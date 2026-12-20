@@ -18,11 +18,12 @@ export default function ComparablesModal({ data, anchorRef, onClose }: Props) {
     const rect = anchorRef.current.getBoundingClientRect();
     const POPOVER_WIDTH = Math.min(640, window.innerWidth - 32);
     const POPOVER_MAX_H = window.innerHeight * 0.6;
-    const spaceBelow = window.innerHeight - rect.bottom - 8;
+    const spaceBelow = window.innerHeight - rect.bottom - 6 - 8;
     const rawTop = spaceBelow >= POPOVER_MAX_H
       ? rect.bottom + 6
       : rect.top - POPOVER_MAX_H - 6;
-    const top = Math.max(8, rawTop);
+    const maxTop = Math.max(8, window.innerHeight - POPOVER_MAX_H - 8);
+    const top = Math.min(Math.max(8, rawTop), maxTop);
     const left = Math.max(
       16,
       Math.min(rect.left, window.innerWidth - POPOVER_WIDTH - 16),

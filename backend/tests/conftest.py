@@ -261,7 +261,7 @@ async def seeded_user_with_subs(db_session: AsyncSession) -> _UserWithSubs:
         await db_session.execute(_text("SELECT id FROM users WHERE google_id = 'seed-subs-google'"))
     ).scalar_one()
     sub_ids: list[int] = []
-    for endpoint in ("https://fcm.example/1", "https://fcm.example/2"):
+    for endpoint in ("https://fcm.googleapis.com/1", "https://fcm.googleapis.com/2"):
         row = await db_session.execute(
             _text("""
                 INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, device_label)

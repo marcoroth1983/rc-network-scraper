@@ -68,23 +68,30 @@ export function useWebPushSubscription() {
     await refresh();
   }, [refresh]);
 
-  const unsubscribeCurrent = useCallback(async () => {
-    const reg = await navigator.serviceWorker.ready;
-    const sub = await reg.pushManager.getSubscription();
-    if (sub) {
-      // Remove from browser push service first, then clean up the backend record
-      // so we don't leave an orphaned subscription that would cause silent delivery failures.
-      await sub.unsubscribe();
-      try {
-        const backendSubs = await notificationsApi.listSubscriptions();
-        const match = backendSubs.find((s) => s.endpoint === sub.endpoint);
-        if (match) await notificationsApi.deleteSubscription(match.id);
-      } catch {
-        // Non-fatal: browser-side unsubscription already succeeded; backend cleanup
-        // is best-effort. The push service will eventually reject dead endpoints.
+  const unsubscribeCurrent = useCallback(async (serverSubId?: number) => {
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        // Remove from browser push service first so push stops locally.
+        await sub.unsubscribe();
       }
+      if (serverSubId !== undefined) {
+        // Caller selected a specific server row: surface any API error so the UI
+        // can report it and keep the surviving row retryable.
+        await notificationsApi.deleteSubscription(serverSubId);
+      } else if (sub) {
+        try {
+          const backendSubs = await notificationsApi.listSubscriptions();
+          const match = backendSubs.find((s) => s.endpoint === sub.endpoint);
+          if (match) await notificationsApi.deleteSubscription(match.id);
+        } catch {
+          // Non-fatal in best-effort mode when no explicit row ID was provided.
+        }
+      }
+    } finally {
+      await refresh();
     }
-    await refresh();
   }, [refresh]);
 
   return { state, supported, subscribe, unsubscribeCurrent, refresh };

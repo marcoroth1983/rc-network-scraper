@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from pywebpush import WebPushException, webpush
 from sqlalchemy import text
@@ -23,6 +24,34 @@ logger = logging.getLogger(__name__)
 # wake the device promptly for these user-facing notifications.
 _PUSH_TTL_SECONDS = 86400
 _PUSH_HEADERS = {"Urgency": "high"}
+
+_ALLOWED_PUSH_EXACT_HOSTS = frozenset({
+    "fcm.googleapis.com",
+    "updates.push.services.mozilla.com",
+})
+_ALLOWED_PUSH_HOST_SUFFIXES = (
+    ".push.apple.com",
+    ".push.services.mozilla.com",
+    ".notify.windows.com",
+)
+
+
+def validate_web_push_endpoint(endpoint: str) -> str:
+    """Validate that a Web Push endpoint targets a known public browser push gateway."""
+    if not endpoint or len(endpoint) > 2048:
+        raise ValueError("Web Push endpoint must be between 1 and 2048 characters")
+    parsed = urlparse(endpoint)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("Web Push endpoint must be an https:// URL with a hostname")
+    if parsed.username or parsed.password:
+        raise ValueError("Web Push endpoint must not contain credentials")
+    host = parsed.hostname.lower().rstrip(".")
+    if host in _ALLOWED_PUSH_EXACT_HOSTS or any(
+        host.endswith(suffix) and len(host) > len(suffix)
+        for suffix in _ALLOWED_PUSH_HOST_SUFFIXES
+    ):
+        return endpoint
+    raise ValueError("Web Push endpoint host is not an allowed public push service")
 
 
 @dataclass(frozen=True)
@@ -59,6 +88,11 @@ async def send_web_push_to_user(user_id: int, payload: dict) -> bool:
     succeeded_ids: list[int] = []
     stale_ids: list[int] = []
     for sub in subs:
+        try:
+            validate_web_push_endpoint(sub.endpoint)
+        except ValueError as exc:
+            logger.warning("web_push: refusing unsafe stored endpoint sub_id=%d: %s", sub.id, exc)
+            continue
         try:
             await asyncio.to_thread(
                 webpush,

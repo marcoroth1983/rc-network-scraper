@@ -87,6 +87,25 @@ async def test_send_passes_ttl_and_urgency_to_webpush(monkeypatch, seeded_user_w
 
 
 @pytest.mark.asyncio
+async def test_helper_refuses_unsafe_stored_endpoint(monkeypatch, db_user, db_session):
+    """Send-time guard must skip any previously stored non-allowlisted endpoint."""
+    from app.notifications import web_push_plugin as mod
+    await db_session.execute(
+        text(
+            "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, device_label) "
+            "VALUES (:uid, 'http://127.0.0.1:8000/internal', 'P', 'A', 'Bad')"
+        ),
+        {"uid": db_user.id},
+    )
+    await db_session.commit()
+    calls: list[dict] = []
+    monkeypatch.setattr(mod, "webpush", lambda **kw: calls.append(kw))
+    ok = await send_web_push_to_user(db_user.id, {"title": "t", "body": "b"})
+    assert ok is False
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_helper_deletes_subscription_on_410_gone(monkeypatch, seeded_user_with_subs, db_session):
     from app.notifications import web_push_plugin as mod
     response = MagicMock(status_code=410)

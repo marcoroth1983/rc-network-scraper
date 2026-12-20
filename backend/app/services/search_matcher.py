@@ -26,26 +26,31 @@ async def check_new_matches(
     if not new_ids:
         return 0
 
-    # Load all active saved searches
-    searches_result = await session.execute(
-        select(SavedSearch).where(SavedSearch.is_active.is_(True))
+    # Load scalar IDs of all active saved searches so an expired ORM instance
+    # after a rollback can never trigger implicit lazy-loading in an error handler.
+    search_ids_result = await session.execute(
+        select(SavedSearch.id).where(SavedSearch.is_active.is_(True))
     )
-    active_searches = list(searches_result.scalars().all())
+    active_search_ids = list(search_ids_result.scalars().all())
 
     total_matches = 0
 
-    for saved_search in active_searches:
+    for search_id in active_search_ids:
         try:
             async with session.begin_nested():
+                saved_search = await session.get(SavedSearch, search_id)
+                if saved_search is None or not saved_search.is_active:
+                    continue
                 matched = await _match_search(session, saved_search, new_ids)
-                total_matches += matched
             # Commit after each search so successful ones are persisted even if a later one fails
             await session.commit()
+            total_matches += matched
         except Exception:
             logger.exception(
                 "Matcher failed for saved search id=%d — skipping",
-                saved_search.id,
+                search_id,
             )
+            await session.rollback()
 
     return total_matches
 

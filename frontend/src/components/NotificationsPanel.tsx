@@ -42,11 +42,11 @@ export function NotificationsPanel() {
     const isCurrentDevice =
       state.status === 'granted-subscribed' && target?.endpoint === state.endpoint;
     const action = isCurrentDevice
-      ? unsubscribeCurrent()
+      ? unsubscribeCurrent(id)
       : notificationsApi.deleteSubscription(id);
     void action
-      .then(() => reloadSubs())
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Fehler'));
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Fehler'))
+      .finally(() => { void reloadSubs(); });
   };
 
   const handleTogglePush = (value: boolean) => {

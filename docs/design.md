@@ -77,7 +77,7 @@ Verified across `frontend/src/components/*.tsx` and `frontend/src/pages/*.tsx`:
 ### Shared Components (`frontend/src/components/`)
 - **Layout & Navigation:** `AuroraBackground`, `PlzBar`, `MobileFooter`, `Pagination`.
 - **Listing Display:** `ListingCard`, `FavoriteCard`.
-- **Filtering & Discovery:** `FilterPanel`, `CategoryModal`, `ComparablesModal`.
+- **Filtering & Discovery:** `FilterPanel`, `CategoryModal`, `ComparablesModal` (desktop: `position: fixed` viewport-relative popover clamped to 8px vertical / 16px horizontal viewport margins; mobile: bottom sheet).
 - **Modals & Dialogs:** `ListingDetailModal` (full-screen overlay with `overflow: hidden` scroll-lock and `Escape` close), `FavoritesModal`, `ConfirmDialog`.
 - **Notifications & PWA:** `NotificationsPanel`, `InstallPrompt`, plus `FirstStartPushPrompt` (`frontend/src/notifications/`).
 - **Admin-only UI:** `ScrapeLog` (renders `null` for non-admin roles).

@@ -109,6 +109,33 @@ describe('NotificationsPanel — device list + prefs toggle', () => {
     await waitFor(() => expect(mockList).toHaveBeenCalledTimes(2));
   });
 
+  it('deleting current device calls unsubscribeCurrent with row id and surfaces server failure', async () => {
+    const unsubscribeCurrent = vi.fn().mockRejectedValueOnce(new Error('server delete failed'));
+    mockHook.mockReturnValue({
+      state: { status: 'granted-subscribed', endpoint: 'https://fcm.googleapis.com/current' },
+      supported: true,
+      subscribe: vi.fn(),
+      unsubscribeCurrent,
+    });
+    const currentSub = {
+      id: 9,
+      endpoint: 'https://fcm.googleapis.com/current',
+      device_label: 'Dieses Gerät',
+      user_agent: null,
+      last_used_at: '2026-01-01T00:00:00Z',
+      created_at: '2026-01-01T00:00:00Z',
+    };
+    mockList.mockResolvedValue([currentSub]);
+    render(<NotificationsPanel />);
+
+    const removeBtn = await screen.findByRole('button', { name: /Gerät Dieses Gerät entfernen/ });
+    fireEvent.click(removeBtn);
+
+    await waitFor(() => expect(unsubscribeCurrent).toHaveBeenCalledWith(9));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/server delete failed/));
+    await waitFor(() => expect(mockList).toHaveBeenCalledTimes(2));
+  });
+
   it('toggling pref calls updateNotificationPrefs with web_push_enabled', async () => {
     mockList.mockResolvedValue([]);
     mockUpdatePrefs.mockResolvedValue(prefs(false));
