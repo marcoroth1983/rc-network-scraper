@@ -18,9 +18,14 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import app.api.auth as auth_mod
 from app.config import Settings, settings
+
+# Sentinel for _make_handler to distinguish "not provided" from None
+_UNSET = object()
 
 # ---------------------------------------------------------------------------
 # Test RSA keypair — generated once per module
@@ -62,7 +67,7 @@ def _mint_id_token(
     email_verified: bool | str = True,
     nonce: str = "test-nonce",
     iss: str = "https://accounts.google.com",
-    aud: str | None = None,
+    aud: str | list[str] | None = None,
     exp_offset: int = 300,
     kid: str | None = _TEST_KID,
 ) -> str:
@@ -91,11 +96,58 @@ def _mint_id_token(
 @pytest.fixture(autouse=True)
 def reset_google_jwks_cache():
     """Isolate the module-level Google JWKS cache between tests."""
-    auth_mod._GOOGLE_JWKS.update(keys=[], fetched=0.0)
-    auth_mod._LAST_UNKNOWN_KID_FETCH = 0.0
+    auth_mod._GOOGLE_JWKS.update(keys=[], fetched=None)
+    auth_mod._LAST_FETCH_ATTEMPT = None
     yield
-    auth_mod._GOOGLE_JWKS.update(keys=[], fetched=0.0)
-    auth_mod._LAST_UNKNOWN_KID_FETCH = 0.0
+    auth_mod._GOOGLE_JWKS.update(keys=[], fetched=None)
+    auth_mod._LAST_FETCH_ATTEMPT = None
+
+
+class _FakeClock:
+    """Controllable stand-in for the module's time source (monotonic only)."""
+
+    def __init__(self, start: float = 1000.0):
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _TrackingSession:
+    """AsyncSession proxy that counts commits/rollbacks and can inject an
+    IntegrityError on a chosen statement — verifies the single-transaction
+    login behavior and the fail-closed DB-conflict path."""
+
+    def __init__(self, inner, *, fail_on: str | None = None):
+        self._inner = inner
+        self._fail_on = fail_on
+        self.commits = 0
+        self.rollbacks = 0
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def execute(self, statement, *args, **kwargs):
+        if self._fail_on and self._fail_on in str(statement):
+            raise IntegrityError(str(statement), {}, RuntimeError("FK violation"))
+        return await self._inner.execute(statement, *args, **kwargs)
+
+    async def commit(self):
+        self.commits += 1
+        await self._inner.commit()
+
+    async def rollback(self):
+        self.rollbacks += 1
+        await self._inner.rollback()
+
+
+# Captured at import time, before any test-time patching — lets
+# _install_google_mock be called repeatedly within one test while still
+# wrapping the REAL client each time.
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 def _install_google_mock(monkeypatch, handler) -> list:
@@ -104,7 +156,6 @@ def _install_google_mock(monkeypatch, handler) -> list:
     Returns the list that accumulates (url, body) tuples for assertions.
     """
     requests: list[tuple[str, bytes]] = []
-    real_client = httpx.AsyncClient
 
     def _wrapped_handler(request: httpx.Request) -> httpx.Response:
         requests.append((str(request.url), request.content))
@@ -112,7 +163,7 @@ def _install_google_mock(monkeypatch, handler) -> list:
 
     def factory(**kwargs):
         kwargs["transport"] = httpx.MockTransport(_wrapped_handler)
-        return real_client(**kwargs)
+        return _REAL_ASYNC_CLIENT(**kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", factory)
     return requests
@@ -123,19 +174,25 @@ def _make_handler(
     id_token: str | None = None,
     token_status: int = 200,
     token_exc: Exception | None = None,
+    token_body: object = _UNSET,
     jwks_exc: Exception | None = None,
     jwks: dict | None = None,
+    jwks_body: object = _UNSET,
 ) :
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url == auth_mod._GOOGLE_TOKEN_URL:
             if token_exc is not None:
                 raise token_exc
+            if token_body is not _UNSET:
+                return httpx.Response(token_status, json=token_body)
             body = {"id_token": id_token} if id_token is not None else {}
             return httpx.Response(token_status, json=body)
         if url == auth_mod._GOOGLE_JWKS_URL:
             if jwks_exc is not None:
                 raise jwks_exc
+            if jwks_body is not _UNSET:
+                return httpx.Response(200, json=jwks_body)
             return httpx.Response(200, json=jwks if jwks is not None else _google_jwks())
         return httpx.Response(404)
 
@@ -492,13 +549,29 @@ class TestAuthGoogleCallback:
     async def test_missing_handshake_cookie_denied(
         self, api_client, db_session, monkeypatch, missing_cookie
     ):
-        """Any missing handshake cookie fails closed — no token exchange happens."""
+        """Any missing handshake cookie fails closed — no token exchange happens.
+        The jar keeps the cookies set by GET /api/auth/google; only the omitted
+        cookie is deleted via its actual jar domain/path, and the outgoing
+        callback request verifiably carries the other two and omits the deleted
+        one (each case exercises its own missing-cookie branch)."""
         monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
         hs = await _handshake(api_client)
-        api_client.cookies.clear()
-        for name in ("oauth_state", "oauth_verifier", "oauth_nonce"):
-            if name != missing_cookie:
-                api_client.cookies.set(name, hs["cookies"][name], domain="test", path="/")
+
+        # Capture the Cookie header of every outgoing request from this client.
+        outgoing_cookie_headers: list[str] = []
+
+        async def _capture(request: httpx.Request) -> None:
+            outgoing_cookie_headers.append(request.headers.get("cookie", ""))
+
+        api_client.event_hooks["request"].append(_capture)
+
+        # Delete ONLY the omitted cookie, using its actual jar domain/path.
+        removed = False
+        for ck in list(api_client.cookies.jar):
+            if ck.name == missing_cookie:
+                api_client.cookies.jar.clear(domain=ck.domain, path=ck.path, name=ck.name)
+                removed = True
+        assert removed, f"{missing_cookie} was never in the jar"
 
         token = _mint_id_token(nonce=hs["nonce"])
         requests = _install_google_mock(monkeypatch, _make_handler(id_token=token))
@@ -512,6 +585,14 @@ class TestAuthGoogleCallback:
         assert "session" not in resp.cookies
         assert not any(u == auth_mod._GOOGLE_TOKEN_URL for u, _ in requests)
         _assert_oauth_cookies_cleared(resp)
+
+        # The outgoing callback request carried the two retained cookies and
+        # verifiably omitted the deleted one.
+        callback_header = outgoing_cookie_headers[-1]
+        assert f"{missing_cookie}=" not in callback_header
+        for name in ("oauth_state", "oauth_verifier", "oauth_nonce"):
+            if name != missing_cookie:
+                assert f"{name}=" in callback_header
 
     @pytest.mark.asyncio
     async def test_state_mismatch_denied(self, api_client, monkeypatch):
@@ -557,9 +638,10 @@ class TestAuthGoogleCallback:
         [
             {"iss": "https://evil.example.com"},          # wrong issuer
             {"aud": "some-other-client-id"},             # wrong audience
+            {"aud": [settings.GOOGLE_CLIENT_ID, "other-client-id"]},  # aud ARRAY containing our client ID
             {"exp_offset": -120},                        # expired
         ],
-        ids=["wrong-iss", "wrong-aud", "expired"],
+        ids=["wrong-iss", "wrong-aud", "aud-array", "expired"],
     )
     async def test_invalid_claims_denied(self, api_client, monkeypatch, kwargs):
         monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
@@ -731,6 +813,370 @@ class TestAuthGoogleCallback:
         assert resp.status_code in (302, 307)
         assert resp.headers["location"] == "http://localhost:4200/login?error=denied"
         _assert_oauth_cookies_cleared(resp)
+
+    @pytest.mark.asyncio
+    async def test_non_ascii_state_denied(self, api_client, monkeypatch):
+        """A non-ASCII state query value denies cleanly via the cookie-clearing
+        redirect instead of raising TypeError from compare_digest."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        hs = await _handshake(api_client)
+        await _seed_callback_cookies(api_client, hs)
+
+        token = _mint_id_token(nonce=hs["nonce"])
+        requests = _install_google_mock(monkeypatch, _make_handler(id_token=token))
+
+        resp = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": "nöün-stàte-ü"},
+        )
+        assert resp.status_code in (302, 307)
+        assert resp.headers["location"] == "http://localhost:4200/login?error=denied"
+        assert "session" not in resp.cookies
+        assert not any(u == auth_mod._GOOGLE_TOKEN_URL for u, _ in requests)
+        _assert_oauth_cookies_cleared(resp)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "token_body",
+        [None, [1, 2, 3], "plain-string", 42],
+        ids=["null", "list", "string", "int"],
+    )
+    async def test_malformed_token_response_shape_denied(
+        self, api_client, db_session, monkeypatch, token_body
+    ):
+        """A token endpoint response that is valid JSON but not an object with a
+        non-empty string id_token fails closed instead of raising."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        hs = await _handshake(api_client)
+        await _seed_callback_cookies(api_client, hs)
+
+        _install_google_mock(monkeypatch, _make_handler(token_body=token_body))
+
+        resp = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs["state"]},
+        )
+        assert resp.status_code in (302, 307)
+        assert resp.headers["location"] == "http://localhost:4200/login?error=denied"
+        assert "session" not in resp.cookies
+        _assert_oauth_cookies_cleared(resp)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "jwks_body",
+        [
+            None,                        # JSON null
+            [1, 2, 3],                   # JSON array
+            {"keys": []},                # empty keys list
+            {"keys": "nope"},            # keys not a list
+            {"keys": ["not-a-dict"]},    # non-object key entry
+            {"keys": [{"kty": "RSA"}]},  # key without kid
+            {"keys": [{"kid": ""}]},     # empty kid
+            {"keys": [{"kid": 123}]},    # non-string kid
+        ],
+        ids=[
+            "null", "array", "empty-keys", "keys-str",
+            "key-not-dict", "no-kid", "empty-kid", "int-kid",
+        ],
+    )
+    async def test_malformed_jwks_denied_and_cache_not_poisoned(
+        self, api_client, db_session, monkeypatch, jwks_body
+    ):
+        """A malformed JWKS response fails closed (denied redirect, all three
+        cookies cleared, no session, no user) and never replaces the cache."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        hs = await _handshake(api_client)
+        await _seed_callback_cookies(api_client, hs)
+
+        token = _mint_id_token(nonce=hs["nonce"])
+        _install_google_mock(
+            monkeypatch, _make_handler(id_token=token, jwks_body=jwks_body)
+        )
+
+        resp = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs["state"]},
+        )
+        assert resp.status_code in (302, 307)
+        assert resp.headers["location"] == "http://localhost:4200/login?error=denied"
+        assert "session" not in resp.cookies
+        users = (
+            await db_session.execute(
+                text("SELECT count(*) FROM users WHERE google_id = :g"),
+                {"g": _GOOGLE_SUB},
+            )
+        ).scalar_one()
+        assert users == 0
+        _assert_oauth_cookies_cleared(resp)
+        # The malformed payload never poisoned the shared cache.
+        assert auth_mod._GOOGLE_JWKS["keys"] == []
+        assert auth_mod._GOOGLE_JWKS["fetched"] is None
+
+    @pytest.mark.asyncio
+    async def test_malformed_jwks_then_valid_jwks_recovers(
+        self, api_client, db_session, monkeypatch
+    ):
+        """After a malformed JWKS response denies a login, the next login with a
+        valid JWKS succeeds — the malformed response left no poisoned cache."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        clock = _FakeClock()
+        monkeypatch.setattr(auth_mod, "time", clock)
+        await _seed_user(db_session, google_id=_GOOGLE_SUB, email=_GOOGLE_EMAIL)
+
+        hs = await _handshake(api_client)
+        await _seed_callback_cookies(api_client, hs)
+        token = _mint_id_token(nonce=hs["nonce"])
+        _install_google_mock(
+            monkeypatch, _make_handler(id_token=token, jwks_body=["poison"])
+        )
+
+        resp = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs["state"]},
+        )
+        assert resp.status_code in (302, 307)
+        assert resp.headers["location"] == "http://localhost:4200/login?error=denied"
+        assert "session" not in resp.cookies
+
+        # Past the fetch cooldown, Google now serves a valid JWKS.
+        clock.advance(auth_mod._KID_COOLDOWN + 1)
+        hs2 = await _handshake(api_client)
+        token2 = _mint_id_token(nonce=hs2["nonce"])
+        _install_google_mock(monkeypatch, _make_handler(id_token=token2))
+
+        resp2 = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs2["state"]},
+        )
+        assert resp2.status_code in (302, 307)
+        assert resp2.headers["location"] == "http://localhost:4200"
+        assert "session" in resp2.cookies
+
+    @pytest.mark.asyncio
+    async def test_expired_cache_known_kid_refreshes_and_fails_closed_on_failure(
+        self, api_client, db_session, monkeypatch
+    ):
+        """A known kid in an EXPIRED cache still triggers a JWKS refresh; if the
+        refresh fails, the callback fails closed instead of trusting stale keys."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        clock = _FakeClock()
+        monkeypatch.setattr(auth_mod, "time", clock)
+        await _seed_user(db_session, google_id=_GOOGLE_SUB, email=_GOOGLE_EMAIL)
+        hs = await _handshake(api_client)
+        await _seed_callback_cookies(api_client, hs)
+        token = _mint_id_token(nonce=hs["nonce"])
+        requests = _install_google_mock(monkeypatch, _make_handler(id_token=token))
+
+        # Prime the cache with a successful login.
+        resp = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs["state"]},
+        )
+        assert resp.status_code in (302, 307)
+        assert "session" in resp.cookies
+        assert sum(1 for u, _ in requests if u == auth_mod._GOOGLE_JWKS_URL) == 1
+
+        # Expire the cache; Google's JWKS endpoint now fails.
+        clock.advance(auth_mod._JWKS_TTL + 1)
+        hs2 = await _handshake(api_client)
+        token2 = _mint_id_token(nonce=hs2["nonce"])
+        requests2 = _install_google_mock(
+            monkeypatch,
+            _make_handler(id_token=token2, jwks_exc=httpx.ConnectError("down")),
+        )
+
+        resp2 = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs2["state"]},
+        )
+        assert resp2.status_code in (302, 307)
+        assert resp2.headers["location"] == "http://localhost:4200/login?error=denied"
+        assert "session" not in resp2.cookies
+        # A refresh WAS attempted even though the kid was already cached.
+        assert any(u == auth_mod._GOOGLE_JWKS_URL for u, _ in requests2)
+
+    @pytest.mark.asyncio
+    async def test_cold_cache_fetch_failure_respects_cooldown(
+        self, api_client, db_session, monkeypatch
+    ):
+        """Multiple callbacks during a cold-cache JWKS outage trigger only ONE
+        fetch attempt; the rest fail closed within the cooldown window instead
+        of hammering Google."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        clock = _FakeClock()
+        monkeypatch.setattr(auth_mod, "time", clock)
+        # The JWKS fetch happens before the nonce check, so a single fixed
+        # token drives all three callbacks.
+        token = _mint_id_token(nonce="fixed-nonce")
+        requests = _install_google_mock(
+            monkeypatch,
+            _make_handler(id_token=token, jwks_exc=httpx.ConnectError("down")),
+        )
+
+        for _ in range(3):
+            hs = await _handshake(api_client)
+            resp = await api_client.get(
+                "/api/auth/google/callback",
+                params={"code": "auth-code", "state": hs["state"]},
+            )
+            assert resp.status_code in (302, 307)
+            assert resp.headers["location"] == "http://localhost:4200/login?error=denied"
+            assert "session" not in resp.cookies
+
+        # Cooldown throttles the 2nd and 3rd callbacks — exactly one fetch.
+        assert sum(1 for u, _ in requests if u == auth_mod._GOOGLE_JWKS_URL) == 1
+
+
+# ---------------------------------------------------------------------------
+# Single-transaction login callback (upsert + approval + event + JWT in ONE txn)
+# ---------------------------------------------------------------------------
+
+
+class TestSingleTransactionLogin:
+    async def _run_callback_with_tracking_session(
+        self, api_client, test_engine, monkeypatch, *, fail_on: str | None
+    ):
+        """Run a full callback against a session proxy that counts commits and
+        can inject an IntegrityError on a chosen statement."""
+        from app.db import get_session
+        from app.main import app
+
+        factory = async_sessionmaker(
+            bind=test_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        tracked: list[_TrackingSession] = []
+
+        async def _override_get_session():
+            async with factory() as session:
+                t = _TrackingSession(session, fail_on=fail_on)
+                tracked.append(t)
+                yield t
+
+        app.dependency_overrides[get_session] = _override_get_session
+        try:
+            hs = await _handshake(api_client)
+            await _seed_callback_cookies(api_client, hs)
+            token = _mint_id_token(nonce=hs["nonce"])
+            _install_google_mock(monkeypatch, _make_handler(id_token=token))
+            resp = await api_client.get(
+                "/api/auth/google/callback",
+                params={"code": "auth-code", "state": hs["state"]},
+            )
+        finally:
+            app.dependency_overrides.pop(get_session, None)
+        return resp, tracked[0]
+
+    @pytest.mark.asyncio
+    async def test_approved_login_commits_exactly_once(
+        self, api_client, db_session, test_engine, monkeypatch
+    ):
+        """The approved path completes upsert + login event + JWT signing before
+        a SINGLE commit — no intermediate commit releases the row lock."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        await _seed_user(db_session, google_id=_GOOGLE_SUB, email=_GOOGLE_EMAIL)
+
+        resp, tracker = await self._run_callback_with_tracking_session(
+            api_client, test_engine, monkeypatch, fail_on=None
+        )
+        assert resp.status_code in (302, 307)
+        assert resp.headers["location"] == "http://localhost:4200"
+        assert "session" in resp.cookies
+        assert tracker.commits == 1
+        assert tracker.rollbacks == 0
+        events = (
+            await db_session.execute(text("SELECT count(*) FROM login_events"))
+        ).scalar_one()
+        assert events == 1
+        _assert_oauth_cookies_cleared(resp)
+
+    @pytest.mark.asyncio
+    async def test_unapproved_login_commits_upsert_only(
+        self, api_client, db_session, test_engine, monkeypatch
+    ):
+        """The unapproved branch commits the upsert without inserting a login
+        event or signing a JWT — one commit, not_approved redirect."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        await _seed_user(
+            db_session, google_id=_GOOGLE_SUB, email=_GOOGLE_EMAIL, approved=False
+        )
+
+        resp, tracker = await self._run_callback_with_tracking_session(
+            api_client, test_engine, monkeypatch, fail_on=None
+        )
+        assert resp.status_code in (302, 307)
+        assert resp.headers["location"] == "http://localhost:4200/login?error=not_approved"
+        assert "session" not in resp.cookies
+        assert tracker.commits == 1
+        assert tracker.rollbacks == 0
+        events = (
+            await db_session.execute(text("SELECT count(*) FROM login_events"))
+        ).scalar_one()
+        assert events == 0
+        _assert_oauth_cookies_cleared(resp)
+
+    @pytest.mark.asyncio
+    async def test_login_events_integrity_error_fails_closed(
+        self, api_client, db_session, test_engine, monkeypatch
+    ):
+        """An IntegrityError on the login_events insert (e.g. FK violation from a
+        concurrent hard-delete) rolls back the whole transaction and fails closed
+        to /login?error=denied — no HTTP 500, cookies cleared, no session."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        await _seed_user(db_session, google_id=_GOOGLE_SUB, email=_GOOGLE_EMAIL)
+
+        resp, tracker = await self._run_callback_with_tracking_session(
+            api_client, test_engine, monkeypatch, fail_on="login_events"
+        )
+        assert resp.status_code in (302, 307)  # NOT 500
+        assert resp.headers["location"] == "http://localhost:4200/login?error=denied"
+        assert "session" not in resp.cookies
+        assert tracker.rollbacks == 1
+        assert tracker.commits == 0
+        events = (
+            await db_session.execute(text("SELECT count(*) FROM login_events"))
+        ).scalar_one()
+        assert events == 0
+        _assert_oauth_cookies_cleared(resp)
+
+    @pytest.mark.asyncio
+    async def test_logout_serialized_after_login_revokes_new_session(
+        self, cookie_client, db_session, monkeypatch
+    ):
+        """A logout that commits AFTER a successful login still revokes the
+        session the login just issued (single-transaction login invariant)."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        await _seed_user(db_session, google_id=_GOOGLE_SUB, email=_GOOGLE_EMAIL)
+
+        hs = await _handshake(cookie_client)
+        await _seed_callback_cookies(cookie_client, hs)
+        token = _mint_id_token(nonce=hs["nonce"])
+        _install_google_mock(monkeypatch, _make_handler(id_token=token))
+
+        resp = await cookie_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs["state"]},
+        )
+        assert resp.status_code in (302, 307)
+        session_token = resp.cookies["session"]
+        uid = (
+            await db_session.execute(
+                text("SELECT id FROM users WHERE google_id = :g"), {"g": _GOOGLE_SUB}
+            )
+        ).scalar_one()
+        assert await _session_version(db_session, uid) == 1
+
+        # The freshly issued session works...
+        assert (
+            await cookie_client.get("/api/auth/me", cookies={"session": session_token})
+        ).status_code == 200
+
+        # ...and a logout serialized after the login revokes exactly it.
+        out = await cookie_client.post("/api/auth/logout", cookies={"session": session_token})
+        assert out.status_code == 200
+        assert await _session_version(db_session, uid) == 2
+        replay = await cookie_client.get("/api/auth/me", cookies={"session": session_token})
+        assert replay.status_code == 401
+
 
 # ---------------------------------------------------------------------------
 # Session revocation — session_version issuance & cookie validation

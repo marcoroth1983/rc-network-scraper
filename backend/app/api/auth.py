@@ -100,23 +100,43 @@ def _pkce_challenge(verifier: str) -> str:
 # async httpx, size cap, TTL, unknown-kid cooldown, asyncio.Lock, single replica)
 # ---------------------------------------------------------------------------
 
-_GOOGLE_JWKS: dict = {"keys": [], "fetched": 0.0}
-_LAST_UNKNOWN_KID_FETCH: float = 0.0  # global throttle — anti kid-spray
+_GOOGLE_JWKS: dict = {"keys": [], "fetched": None}  # fetched: monotonic ts of last SUCCESSFUL fetch
+_LAST_FETCH_ATTEMPT: float | None = None  # monotonic ts of last fetch ATTEMPT (success or failure)
 _JWKS_LOCK = asyncio.Lock()
 _MAX_JWKS_BYTES = 64 * 1024
 _JWKS_TTL = 300        # cache lifespan (seconds)
-_KID_COOLDOWN = 30     # min seconds between refetches once the cache is fresh
+_KID_COOLDOWN = 30     # min seconds between fetch attempts (anti kid-spray / outage throttle)
 
 
-async def _fetch_google_jwks() -> dict:
-    """Fetch Google's JWKS. Raises InvalidTokenError on any failure (fail-closed)."""
+def _validate_jwks(payload: Any) -> list[dict]:
+    """Validate a decoded JWKS payload's shape and return its keys list.
+
+    Raises InvalidTokenError unless payload is a JSON object with a non-empty
+    list of key objects, each carrying a non-empty string kid — malformed data
+    must never reach the shared cache.
+    """
+    if not isinstance(payload, dict):
+        raise InvalidTokenError("JWKS payload is not a JSON object")
+    keys = payload.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise InvalidTokenError("JWKS payload has no non-empty keys list")
+    for k in keys:
+        kid = k.get("kid") if isinstance(k, dict) else None
+        if not isinstance(kid, str) or not kid:
+            raise InvalidTokenError("JWKS key missing non-empty string kid")
+    return keys
+
+
+async def _fetch_google_jwks() -> list[dict]:
+    """Fetch and validate Google's JWKS. Raises InvalidTokenError on any failure
+    (fail-closed); the returned keys list is guaranteed well-formed."""
     try:
         async with httpx.AsyncClient(timeout=5) as c:
             r = await c.get(_GOOGLE_JWKS_URL)
             r.raise_for_status()
             if len(r.content) > _MAX_JWKS_BYTES:
                 raise InvalidTokenError("JWKS too large")
-            return r.json()
+            return _validate_jwks(r.json())
     except (httpx.HTTPError, ValueError) as e:
         raise InvalidTokenError(f"JWKS fetch failed: {e}") from e
 
@@ -124,24 +144,44 @@ async def _fetch_google_jwks() -> dict:
 async def _get_google_key(kid: str) -> Any:
     """Resolve a signing key from the cached/fresh JWKS by kid.
 
-    Raises InvalidTokenError on unknown kid or fetch failure — the callback
-    maps that to the denied redirect (fail-closed, never a 500).
+    Cache age and the fetch cooldown are computed with time.monotonic() under
+    the lock. An expired cache is always refreshed (even for a known kid) and
+    is never trusted while stale: if the refresh fails or is in cooldown, this
+    fails closed. Raises InvalidTokenError on unknown kid or any unusable key.
     """
-    global _LAST_UNKNOWN_KID_FETCH
-    now = time.time()
+    global _LAST_FETCH_ATTEMPT
     async with _JWKS_LOCK:
-        fresh = now - _GOOGLE_JWKS["fetched"] < _JWKS_TTL
+        now = time.monotonic()
+        fresh = (
+            _GOOGLE_JWKS["fetched"] is not None
+            and now - _GOOGLE_JWKS["fetched"] < _JWKS_TTL
+        )
         have = any(k.get("kid") == kid for k in _GOOGLE_JWKS["keys"])
-        if not have and (
-            not fresh or now - _LAST_UNKNOWN_KID_FETCH >= _KID_COOLDOWN
-        ):
-            _LAST_UNKNOWN_KID_FETCH = time.time()
-            jwks = await _fetch_google_jwks()
-            _GOOGLE_JWKS.update(keys=jwks.get("keys", []), fetched=time.time())
+        if not fresh or not have:
+            cooldown_ok = (
+                _LAST_FETCH_ATTEMPT is None
+                or now - _LAST_FETCH_ATTEMPT >= _KID_COOLDOWN
+            )
+            if cooldown_ok:
+                _LAST_FETCH_ATTEMPT = now
+                try:
+                    keys = await _fetch_google_jwks()
+                except InvalidTokenError:
+                    keys = None  # keep whatever cache we have; fail closed below if stale
+                if keys is not None:
+                    _GOOGLE_JWKS.update(keys=keys, fetched=time.monotonic())
+                    fresh = True
+            if not fresh:
+                # Cache is cold/expired and a refresh is unavailable (failed or
+                # in cooldown) — deny rather than trust stale keys.
+                raise InvalidTokenError("JWKS cache stale and refresh unavailable")
         jwk = next((k for k in _GOOGLE_JWKS["keys"] if k.get("kid") == kid), None)
     if jwk is None:
         raise InvalidTokenError("unknown kid")
-    return jwt.PyJWK(jwk).key
+    try:
+        return jwt.PyJWK(jwk).key
+    except (jwt.PyJWTError, TypeError, AttributeError, ValueError) as e:
+        raise InvalidTokenError(f"unusable JWK: {e}") from e
 
 
 async def _verify_google_id_token(id_token: str, expected_nonce: str) -> dict:
@@ -162,17 +202,28 @@ async def _verify_google_id_token(id_token: str, expected_nonce: str) -> dict:
         key,
         algorithms=["RS256"],
         audience=settings.GOOGLE_CLIENT_ID,
-        options={"require": ["exp", "iss", "aud", "sub"]},
+        # strict_aud: the aud claim must be a single value exactly equal to
+        # GOOGLE_CLIENT_ID — an audience ARRAY containing the client ID is rejected.
+        options={"require": ["exp", "iss", "aud", "sub"], "strict_aud": True},
     )
     if claims.get("iss") not in _GOOGLE_ISSUERS:
         raise InvalidTokenError("bad iss")
     nonce = claims.get("nonce")
-    if not isinstance(nonce, str) or not secrets.compare_digest(nonce, expected_nonce):
+    # Compare UTF-8 bytes: str compare_digest rejects non-ASCII with TypeError.
+    if (
+        not isinstance(nonce, str)
+        or not secrets.compare_digest(nonce.encode("utf-8"), expected_nonce.encode("utf-8"))
+    ):
         raise InvalidTokenError("nonce mismatch")
-    if not claims.get("sub"):
-        raise InvalidTokenError("empty sub")
-    if not claims.get("email"):
-        raise InvalidTokenError("empty email")
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not sub:
+        raise InvalidTokenError("missing or empty sub")
+    email = claims.get("email")
+    if not isinstance(email, str) or not email:
+        raise InvalidTokenError("missing or empty email")
+    name = claims.get("name")
+    if name is not None and not isinstance(name, str):
+        raise InvalidTokenError("name must be a string or absent")
     if claims.get("email_verified") is not True:
         raise InvalidTokenError("email not verified")
     return claims
@@ -231,7 +282,8 @@ async def auth_google_callback(
         not stored_state
         or not code_verifier
         or not nonce
-        or not secrets.compare_digest(stored_state, state)
+        # UTF-8 bytes: non-ASCII query values must deny, not raise TypeError.
+        or not secrets.compare_digest(stored_state.encode("utf-8"), state.encode("utf-8"))
     ):
         return _denied_response()
 
@@ -252,17 +304,26 @@ async def auth_google_callback(
                 },
             )
             token_resp.raise_for_status()
-            id_token = token_resp.json()["id_token"]
+            payload = token_resp.json()
+            if not isinstance(payload, dict):
+                raise InvalidTokenError("malformed token response")
+            id_token = payload.get("id_token")
+            if not isinstance(id_token, str) or not id_token:
+                raise InvalidTokenError("missing or empty id_token")
         claims = await _verify_google_id_token(id_token, nonce)
     except (httpx.HTTPError, InvalidTokenError, KeyError, ValueError):
         return _denied_response()
 
+    # Claim types are validated in _verify_google_id_token — safe to use here.
     google_id = claims["sub"]
     email = claims["email"]
     name = claims.get("name")
 
-    # Upsert user (update email/name if returning user). A unique-email
-    # collision rolls back and fails closed instead of raising a 500.
+    # Single transaction: upsert (RETURNING id, is_approved, session_version
+    # under the row lock), approval decision, login event, and JWT signing all
+    # complete before ONE commit. Any IntegrityError (unique-email collision
+    # or FK violation from a concurrent hard-delete) rolls back and fails
+    # closed instead of raising a 500.
     try:
         result = await session.execute(
             text("""
@@ -274,26 +335,26 @@ async def auth_google_callback(
             """),
             {"google_id": google_id, "email": email, "name": name},
         )
+        row = result.fetchone()
+        user_id, is_approved, session_version = row[0], row[1], row[2]
+
+        if not is_approved:
+            # Commit the upsert only — no login event, no JWT.
+            await session.commit()
+            response = RedirectResponse(f"{settings.FRONTEND_URL}/login?error=not_approved")
+            _clear_oauth_cookies(response)
+            return response
+
+        # PLAN-033: record successful, approved login for usage metrics
+        await session.execute(
+            text("INSERT INTO login_events (user_id) VALUES (:uid)"),
+            {"uid": user_id},
+        )
+        token = create_jwt(user_id, session_version)
         await session.commit()
     except IntegrityError:
         await session.rollback()
         return _denied_response()
-    row = result.fetchone()
-    user_id, is_approved, session_version = row[0], row[1], row[2]
-
-    if not is_approved:
-        response = RedirectResponse(f"{settings.FRONTEND_URL}/login?error=not_approved")
-        _clear_oauth_cookies(response)
-        return response
-
-    # PLAN-033: record successful, approved login for usage metrics
-    await session.execute(
-        text("INSERT INTO login_events (user_id) VALUES (:uid)"),
-        {"uid": user_id},
-    )
-    await session.commit()
-
-    token = create_jwt(user_id, session_version)
     response = RedirectResponse(settings.FRONTEND_URL)
     _clear_oauth_cookies(response)
     response.set_cookie("session", token, **_cookie_kwargs(max_age=settings.JWT_EXPIRE_DAYS * 86400))
