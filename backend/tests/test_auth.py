@@ -185,6 +185,13 @@ def _make_handler(
             if token_exc is not None:
                 raise token_exc
             if token_body is not _UNSET:
+                if token_body is None:
+                    # httpx treats json=None as an EMPTY body, not JSON null.
+                    return httpx.Response(
+                        token_status,
+                        content=b"null",
+                        headers={"content-type": "application/json"},
+                    )
                 return httpx.Response(token_status, json=token_body)
             body = {"id_token": id_token} if id_token is not None else {}
             return httpx.Response(token_status, json=body)
@@ -192,6 +199,13 @@ def _make_handler(
             if jwks_exc is not None:
                 raise jwks_exc
             if jwks_body is not _UNSET:
+                if jwks_body is None:
+                    # httpx treats json=None as an EMPTY body, not JSON null.
+                    return httpx.Response(
+                        200,
+                        content=b"null",
+                        headers={"content-type": "application/json"},
+                    )
                 return httpx.Response(200, json=jwks_body)
             return httpx.Response(200, json=jwks if jwks is not None else _google_jwks())
         return httpx.Response(404)
@@ -939,6 +953,58 @@ class TestAuthGoogleCallback:
         assert "session" not in resp.cookies
 
         # Past the fetch cooldown, Google now serves a valid JWKS.
+        clock.advance(auth_mod._KID_COOLDOWN + 1)
+        hs2 = await _handshake(api_client)
+        token2 = _mint_id_token(nonce=hs2["nonce"])
+        _install_google_mock(monkeypatch, _make_handler(id_token=token2))
+
+        resp2 = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs2["state"]},
+        )
+        assert resp2.status_code in (302, 307)
+        assert resp2.headers["location"] == "http://localhost:4200"
+        assert "session" in resp2.cookies
+
+    @pytest.mark.asyncio
+    async def test_unusable_key_jwks_denies_cache_not_fresh_and_recovers(
+        self, api_client, db_session, monkeypatch
+    ):
+        """A structurally valid JWKS whose matching key is unusable (RSA without
+        n/e) fails closed WITHOUT marking the cache fresh or publishing the keys;
+        only the fetch attempt is recorded. After the cooldown a valid JWKS
+        restores login cleanly."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        clock = _FakeClock()
+        monkeypatch.setattr(auth_mod, "time", clock)
+        await _seed_user(db_session, google_id=_GOOGLE_SUB, email=_GOOGLE_EMAIL)
+
+        hs = await _handshake(api_client)
+        await _seed_callback_cookies(api_client, hs)
+        token = _mint_id_token(nonce=hs["nonce"])
+        _install_google_mock(
+            monkeypatch,
+            _make_handler(
+                id_token=token,
+                jwks_body={"keys": [{"kid": _TEST_KID, "kty": "RSA"}]},
+            ),
+        )
+
+        resp = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs["state"]},
+        )
+        assert resp.status_code in (302, 307)
+        assert resp.headers["location"] == "http://localhost:4200/login?error=denied"
+        assert "session" not in resp.cookies
+        _assert_oauth_cookies_cleared(resp)
+        # The unusable key never reached the cache and the cache is NOT fresh.
+        assert auth_mod._GOOGLE_JWKS["keys"] == []
+        assert auth_mod._GOOGLE_JWKS["fetched"] is None
+        # The failed fetch attempt IS recorded so the cooldown throttles retries.
+        assert auth_mod._LAST_FETCH_ATTEMPT is not None
+
+        # Past the fetch cooldown, Google serves a valid JWKS — login recovers.
         clock.advance(auth_mod._KID_COOLDOWN + 1)
         hs2 = await _handshake(api_client)
         token2 = _mint_id_token(nonce=hs2["nonce"])

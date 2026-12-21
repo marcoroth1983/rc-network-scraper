@@ -129,16 +129,29 @@ def _validate_jwks(payload: Any) -> list[dict]:
 
 async def _fetch_google_jwks() -> list[dict]:
     """Fetch and validate Google's JWKS. Raises InvalidTokenError on any failure
-    (fail-closed); the returned keys list is guaranteed well-formed."""
+    (fail-closed); the returned keys list is guaranteed well-formed AND every
+    entry is guaranteed to yield a usable signing key."""
     try:
         async with httpx.AsyncClient(timeout=5) as c:
             r = await c.get(_GOOGLE_JWKS_URL)
             r.raise_for_status()
             if len(r.content) > _MAX_JWKS_BYTES:
                 raise InvalidTokenError("JWKS too large")
-            return _validate_jwks(r.json())
+            keys = _validate_jwks(r.json())
     except (httpx.HTTPError, ValueError) as e:
         raise InvalidTokenError(f"JWKS fetch failed: {e}") from e
+    # Construct EVERY signing key before returning: a structurally valid envelope
+    # with unusable key material (e.g. RSA missing n/e) must never reach the
+    # shared cache or mark it fresh — only _LAST_FETCH_ATTEMPT is updated by the
+    # caller, so the cooldown still throttles retries (F1).
+    for entry in keys:
+        try:
+            jwt.PyJWK(entry).key
+        except (jwt.PyJWTError, TypeError, ValueError, KeyError) as e:
+            # PyJWTError covers InvalidTokenError AND InvalidKeyError (e.g. RSA
+            # entry missing n/e) — both normalize to InvalidTokenError here.
+            raise InvalidTokenError(f"unusable JWK: {e}") from e
+    return keys
 
 
 async def _get_google_key(kid: str) -> Any:
