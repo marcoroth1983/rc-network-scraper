@@ -1,11 +1,26 @@
-"""Google OAuth2 flow + session management."""
+"""Google OIDC login (Authorization Code + PKCE S256) + session management.
+
+The flow verifies Google's ID token against Google's cached JWKS (RS256,
+iss/aud/exp/nonce/sub/email, strict email_verified) and no longer calls the
+legacy v2 userinfo endpoint. All handshake state lives in HttpOnly,
+SameSite=Lax cookies with a 300 s TTL; every callback exit path clears them
+and fails closed to /login?error=denied.
+"""
+import asyncio
+import base64
+import hashlib
 import secrets
-from urllib.parse import quote, unquote, urlencode
+import time
+from typing import Any
+from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, Query, Request
+import jwt
+from jwt import InvalidTokenError
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -17,10 +32,16 @@ from app.security import create_jwt
 router = APIRouter()
 
 _GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-
-
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
-_GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
+_GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+_GOOGLE_ISSUERS = {"https://accounts.google.com", "accounts.google.com"}
+
+_OAUTH_COOKIE_TTL = 300  # seconds — handshake cookies live 5 minutes
+
+
+# ---------------------------------------------------------------------------
+# Cookie helpers
+# ---------------------------------------------------------------------------
 
 
 def _cookie_domain_kwargs() -> dict[str, str]:
@@ -47,28 +68,127 @@ def _cookie_kwargs(*, max_age: int | None = None) -> dict:
     return kwargs
 
 
+_OAUTH_COOKIE_NAMES = ("oauth_state", "oauth_verifier", "oauth_nonce")
+
+
 def _clear_oauth_cookies(resp: RedirectResponse) -> None:
-    """Delete oauth_state and oauth_return cookies with fully-matched attributes."""
-    resp.delete_cookie("oauth_state", **_cookie_kwargs())
-    resp.delete_cookie("oauth_return", **_cookie_kwargs())
+    """Delete all three handshake cookies with fully-matched attributes."""
+    for name in _OAUTH_COOKIE_NAMES:
+        resp.delete_cookie(name, **_cookie_kwargs())
 
 
-def _resolve_return_base(return_to: str | None) -> str:
-    """Validate return_to against the exact-match allowlist; fall back to FRONTEND_URL.
+def _denied_response() -> RedirectResponse:
+    """Fail-closed redirect to the login error state, clearing handshake cookies."""
+    resp = RedirectResponse(f"{settings.FRONTEND_URL}/login?error=denied")
+    _clear_oauth_cookies(resp)
+    return resp
 
-    Reads settings live — correct; tests can monkeypatch the singleton.
+
+# ---------------------------------------------------------------------------
+# PKCE (RFC 7636, S256)
+# ---------------------------------------------------------------------------
+
+
+def _pkce_challenge(verifier: str) -> str:
+    """S256: base64url(sha256(verifier)) without padding."""
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+# ---------------------------------------------------------------------------
+# Google JWKS cache + ID token verification (mirrors the cockpit_auth pattern:
+# async httpx, size cap, TTL, unknown-kid cooldown, asyncio.Lock, single replica)
+# ---------------------------------------------------------------------------
+
+_GOOGLE_JWKS: dict = {"keys": [], "fetched": 0.0}
+_LAST_UNKNOWN_KID_FETCH: float = 0.0  # global throttle — anti kid-spray
+_JWKS_LOCK = asyncio.Lock()
+_MAX_JWKS_BYTES = 64 * 1024
+_JWKS_TTL = 300        # cache lifespan (seconds)
+_KID_COOLDOWN = 30     # min seconds between refetches once the cache is fresh
+
+
+async def _fetch_google_jwks() -> dict:
+    """Fetch Google's JWKS. Raises InvalidTokenError on any failure (fail-closed)."""
+    try:
+        async with httpx.AsyncClient(timeout=5) as c:
+            r = await c.get(_GOOGLE_JWKS_URL)
+            r.raise_for_status()
+            if len(r.content) > _MAX_JWKS_BYTES:
+                raise InvalidTokenError("JWKS too large")
+            return r.json()
+    except (httpx.HTTPError, ValueError) as e:
+        raise InvalidTokenError(f"JWKS fetch failed: {e}") from e
+
+
+async def _get_google_key(kid: str) -> Any:
+    """Resolve a signing key from the cached/fresh JWKS by kid.
+
+    Raises InvalidTokenError on unknown kid or fetch failure — the callback
+    maps that to the denied redirect (fail-closed, never a 500).
     """
-    allowed = {settings.FRONTEND_URL, settings.ADMIN_URL}
-    return return_to if return_to in allowed else settings.FRONTEND_URL
+    global _LAST_UNKNOWN_KID_FETCH
+    now = time.time()
+    async with _JWKS_LOCK:
+        fresh = now - _GOOGLE_JWKS["fetched"] < _JWKS_TTL
+        have = any(k.get("kid") == kid for k in _GOOGLE_JWKS["keys"])
+        if not have and (
+            not fresh or now - _LAST_UNKNOWN_KID_FETCH >= _KID_COOLDOWN
+        ):
+            _LAST_UNKNOWN_KID_FETCH = time.time()
+            jwks = await _fetch_google_jwks()
+            _GOOGLE_JWKS.update(keys=jwks.get("keys", []), fetched=time.time())
+        jwk = next((k for k in _GOOGLE_JWKS["keys"] if k.get("kid") == kid), None)
+    if jwk is None:
+        raise InvalidTokenError("unknown kid")
+    return jwt.PyJWK(jwk).key
+
+
+async def _verify_google_id_token(id_token: str, expected_nonce: str) -> dict:
+    """Verify a Google OIDC ID token. Raises InvalidTokenError on any failure.
+
+    Enforces RS256 only (no embedded-key headers), signature via Google's JWKS,
+    iss in the two accepted Google issuers, aud == GOOGLE_CLIENT_ID, exp, nonce
+    (constant-time), non-empty sub and email, and strict email_verified is True.
+    """
+    header = jwt.get_unverified_header(id_token)
+    if header.get("alg") != "RS256" or "kid" not in header:
+        raise InvalidTokenError("bad alg/kid")
+    if any(k in header for k in ("jku", "x5u", "jwk", "x5c")):
+        raise InvalidTokenError("embedded key header rejected")
+    key = await _get_google_key(header["kid"])
+    claims = jwt.decode(
+        id_token,
+        key,
+        algorithms=["RS256"],
+        audience=settings.GOOGLE_CLIENT_ID,
+        options={"require": ["exp", "iss", "aud", "sub"]},
+    )
+    if claims.get("iss") not in _GOOGLE_ISSUERS:
+        raise InvalidTokenError("bad iss")
+    nonce = claims.get("nonce")
+    if not isinstance(nonce, str) or not secrets.compare_digest(nonce, expected_nonce):
+        raise InvalidTokenError("nonce mismatch")
+    if not claims.get("sub"):
+        raise InvalidTokenError("empty sub")
+    if not claims.get("email"):
+        raise InvalidTokenError("empty email")
+    if claims.get("email_verified") is not True:
+        raise InvalidTokenError("email not verified")
+    return claims
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
 
 
 @router.get("/auth/google")
-async def auth_google(
-    request: Request,
-    return_to: str | None = Query(default=None),
-) -> RedirectResponse:
-    """Redirect browser to Google OAuth consent screen."""
-    state = secrets.token_hex(16)
+async def auth_google() -> RedirectResponse:
+    """Redirect browser to Google's OIDC consent screen (Authorization Code + PKCE)."""
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    code_verifier = secrets.token_urlsafe(32)
     params = {
         "client_id": settings.GOOGLE_CLIENT_ID,
         "redirect_uri": f"{settings.PUBLIC_BASE_URL}/api/auth/google/callback",
@@ -76,11 +196,17 @@ async def auth_google(
         "scope": "openid email profile",
         "state": state,
         "access_type": "online",
+        "code_challenge": _pkce_challenge(code_verifier),
+        "code_challenge_method": "S256",
+        "nonce": nonce,
     }
-    return_base = _resolve_return_base(return_to)
     response = RedirectResponse(f"{_GOOGLE_AUTH_URL}?{urlencode(params)}")
-    response.set_cookie("oauth_state", state, **_cookie_kwargs(max_age=300))
-    response.set_cookie("oauth_return", quote(return_base, safe=""), **_cookie_kwargs(max_age=300))
+    for name, value in (
+        ("oauth_state", state),
+        ("oauth_verifier", code_verifier),
+        ("oauth_nonce", nonce),
+    ):
+        response.set_cookie(name, value, **_cookie_kwargs(max_age=_OAUTH_COOKIE_TTL))
     return response
 
 
@@ -92,78 +218,71 @@ async def auth_google_callback(
     state: str | None = None,
     error: str | None = None,
 ) -> RedirectResponse:
-    """Handle Google OAuth callback."""
-    raw_return = request.cookies.get("oauth_return")
-    base = _resolve_return_base(unquote(raw_return) if raw_return else None)
+    """Handle the Google OIDC callback. Fails closed to /login?error=denied."""
+    # User denied consent, or a malformed callback
+    if error or not code or not state:
+        return _denied_response()
 
-    # User denied consent
-    if error:
-        resp = RedirectResponse(f"{base}/login?error=denied")
-        _clear_oauth_cookies(resp)
-        return resp
-
-    if not code or not state:
-        resp = RedirectResponse(f"{base}/login?error=denied")
-        _clear_oauth_cookies(resp)
-        return resp
-
-    # Validate CSRF state
+    # CSRF state + handshake cookies
     stored_state = request.cookies.get("oauth_state")
-    if not stored_state or not secrets.compare_digest(stored_state, state):
-        resp = RedirectResponse(f"{base}/login?error=denied")
-        _clear_oauth_cookies(resp)
-        return resp
+    code_verifier = request.cookies.get("oauth_verifier")
+    nonce = request.cookies.get("oauth_nonce")
+    if (
+        not stored_state
+        or not code_verifier
+        or not nonce
+        or not secrets.compare_digest(stored_state, state)
+    ):
+        return _denied_response()
 
-    # Exchange code for access token
+    # Token exchange (with PKCE verifier) + ID token verification.
+    # Every Google/JWT failure fails closed — never an HTTP 500.
     redirect_uri = f"{settings.PUBLIC_BASE_URL}/api/auth/google/callback"
     try:
         async with httpx.AsyncClient() as client:
-            token_resp = await client.post(_GOOGLE_TOKEN_URL, data={
-                "code": code,
-                "client_id": settings.GOOGLE_CLIENT_ID,
-                "client_secret": settings.GOOGLE_CLIENT_SECRET,
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-            })
-            token_resp.raise_for_status()
-            access_token = token_resp.json()["access_token"]
-
-            userinfo_resp = await client.get(
-                _GOOGLE_USERINFO_URL,
-                headers={"Authorization": f"Bearer {access_token}"},
+            token_resp = await client.post(
+                _GOOGLE_TOKEN_URL,
+                data={
+                    "code": code,
+                    "client_id": settings.GOOGLE_CLIENT_ID,
+                    "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                    "redirect_uri": redirect_uri,
+                    "grant_type": "authorization_code",
+                    "code_verifier": code_verifier,
+                },
             )
-            userinfo_resp.raise_for_status()
-            userinfo = userinfo_resp.json()
-    except httpx.HTTPStatusError:
-        # Code already used or Google rejected the exchange (e.g. duplicate callback)
-        resp = RedirectResponse(f"{base}/login?error=denied")
-        _clear_oauth_cookies(resp)
-        return resp
+            token_resp.raise_for_status()
+            id_token = token_resp.json()["id_token"]
+        claims = await _verify_google_id_token(id_token, nonce)
+    except (httpx.HTTPError, InvalidTokenError, KeyError, ValueError):
+        return _denied_response()
 
-    google_id = userinfo["id"]
-    email = userinfo["email"]
-    name = userinfo.get("name")
+    google_id = claims["sub"]
+    email = claims["email"]
+    name = claims.get("name")
 
-    # Upsert user (update email/name if returning user)
-    result = await session.execute(
-        text("""
-            INSERT INTO users (google_id, email, name)
-            VALUES (:google_id, :email, :name)
-            ON CONFLICT (google_id) DO UPDATE
-              SET email = EXCLUDED.email, name = EXCLUDED.name
-            RETURNING id, is_approved
-        """),
-        {"google_id": google_id, "email": email, "name": name},
-    )
-    await session.commit()
+    # Upsert user (update email/name if returning user). A unique-email
+    # collision rolls back and fails closed instead of raising a 500.
+    try:
+        result = await session.execute(
+            text("""
+                INSERT INTO users (google_id, email, name)
+                VALUES (:google_id, :email, :name)
+                ON CONFLICT (google_id) DO UPDATE
+                  SET email = EXCLUDED.email, name = EXCLUDED.name
+                RETURNING id, is_approved
+            """),
+            {"google_id": google_id, "email": email, "name": name},
+        )
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        return _denied_response()
     row = result.fetchone()
     user_id, is_approved = row[0], row[1]
 
-    # Always clear the state and return cookies
     if not is_approved:
-        response = RedirectResponse(
-            f"{base}/login?error=not_approved&email={quote(email)}"
-        )
+        response = RedirectResponse(f"{settings.FRONTEND_URL}/login?error=not_approved")
         _clear_oauth_cookies(response)
         return response
 
@@ -175,7 +294,7 @@ async def auth_google_callback(
     await session.commit()
 
     token = create_jwt(user_id)
-    response = RedirectResponse(base)
+    response = RedirectResponse(settings.FRONTEND_URL)
     _clear_oauth_cookies(response)
     response.set_cookie("session", token, **_cookie_kwargs(max_age=settings.JWT_EXPIRE_DAYS * 86400))
     return response

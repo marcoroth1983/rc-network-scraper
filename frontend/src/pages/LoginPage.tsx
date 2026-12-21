@@ -15,7 +15,6 @@ function GoogleIcon() {
 export default function LoginPage() {
   const [params] = useSearchParams()
   const error = params.get('error')
-  const email = params.get('email')
   const [privacyOpen, setPrivacyOpen] = useState(false)
   const [loggingIn, setLoggingIn] = useState(false)
 
@@ -72,8 +71,7 @@ export default function LoginPage() {
                  borderColor: 'rgba(251,191,36,0.2)',
                  color: '#FDE68A',
                }}>
-            <strong>Kein Zugang.</strong>
-            {email && <> Dein Account ({email}) wurde noch nicht freigeschaltet.</>}
+            <strong>Kein Zugang.</strong> Dein Account wurde noch nicht freigeschaltet.
           </div>
         )}
 
