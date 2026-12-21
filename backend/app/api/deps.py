@@ -42,6 +42,14 @@ async def _load_cookie_user(request: Request, db: AsyncSession) -> User:
     user = result.scalar_one_or_none()
     if not user or not user.is_approved:
         raise HTTPException(status_code=401, detail="Not authorized")
+
+    # Server-side session revocation: the token's `ver` claim must equal the
+    # user's current session_version. Missing, non-integer (bool included —
+    # Python bool is an int subclass), or mismatched `ver` is rejected, so
+    # legacy tokens without `ver` can never bypass revocation.
+    ver = payload.get("ver")
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver != user.session_version:
+        raise HTTPException(status_code=401, detail="Invalid session")
     return user
 
 

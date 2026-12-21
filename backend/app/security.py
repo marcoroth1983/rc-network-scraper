@@ -6,10 +6,15 @@ import jwt
 from app.config import settings
 
 
-def create_jwt(user_id: int) -> str:
+def create_jwt(user_id: int, session_version: int = 1) -> str:
+    """Issue a session JWT. `ver` carries the user's current session_version so
+    the cookie loader can reject tokens from revoked sessions."""
+    now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
-        "exp": datetime.now(timezone.utc) + timedelta(days=settings.JWT_EXPIRE_DAYS),
+        "iat": now,
+        "exp": now + timedelta(days=settings.JWT_EXPIRE_DAYS),
+        "ver": session_version,
     }
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 

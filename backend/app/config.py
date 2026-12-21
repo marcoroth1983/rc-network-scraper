@@ -41,7 +41,7 @@ class Settings(BaseSettings):
 
     # Optional with sensible defaults
     JWT_ALGORITHM: str = "HS256"
-    JWT_EXPIRE_DAYS: int = 30
+    JWT_EXPIRE_DAYS: int = 14
     PUBLIC_BASE_URL: str = "http://localhost:8002"   # used for OAuth redirect_uri
     FRONTEND_URL: str = "http://localhost:4200"
     ALLOWED_ORIGINS: str = "http://localhost:4200"  # comma-separated
@@ -106,6 +106,15 @@ class Settings(BaseSettings):
     def must_not_be_empty(cls, v: str) -> str:
         if not v.strip():
             raise ValueError("must not be empty")
+        return v
+
+    @field_validator("JWT_SECRET")
+    @classmethod
+    def jwt_secret_min_length(cls, v: str) -> str:
+        # Fail startup on weak secrets — 32 characters is the practical minimum
+        # for an HS256 signing key.
+        if len(v.strip()) < 32:
+            raise ValueError("JWT_SECRET must be at least 32 characters long")
         return v
 
     @model_validator(mode="after")

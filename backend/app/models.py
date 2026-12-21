@@ -97,6 +97,11 @@ class User(Base):
     name: Mapped[str | None] = mapped_column(String(255))
     is_approved: Mapped[bool] = mapped_column(Boolean, server_default="false", nullable=False)
     role: Mapped[str] = mapped_column(String(20), nullable=False, server_default="member")
+    # Server-side session revocation: embedded as `ver` in session JWTs; logout
+    # increments it so stolen/copied tokens are rejected on subsequent requests.
+    session_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="1", default=1
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

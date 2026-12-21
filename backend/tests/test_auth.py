@@ -9,17 +9,18 @@ from __future__ import annotations
 
 import base64
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
 import app.api.auth as auth_mod
-from app.config import settings
+from app.config import Settings, settings
 
 # ---------------------------------------------------------------------------
 # Test RSA keypair — generated once per module
@@ -178,6 +179,82 @@ def _assert_oauth_cookies_cleared(resp: httpx.Response) -> None:
         matching = [h for h in headers if h.startswith(f"{name}=")]
         assert matching, f"{name} deletion cookie missing"
         assert "Max-Age=0" in matching[0], f"{name} not expired"
+
+
+# ---------------------------------------------------------------------------
+# Session revocation helpers (server-side session_version)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+async def cookie_client(test_engine):
+    """AsyncClient with the REAL cookie auth dependencies (only get_session
+    overridden to hit the test DB). Used to exercise session_version checks
+    end-to-end through GET /api/auth/me and the break-glass admin path."""
+    from app.db import get_session
+    from app.main import app
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    factory = async_sessionmaker(
+        bind=test_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    async def _override_get_session():
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = _override_get_session
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+    app.dependency_overrides.clear()
+
+
+async def _seed_user(
+    db_session,
+    *,
+    google_id: str,
+    email: str,
+    approved: bool = True,
+    role: str = "member",
+    session_version: int = 1,
+) -> int:
+    """Insert a user with an explicit session_version; return its id."""
+    row = await db_session.execute(
+        text(
+            "INSERT INTO users (google_id, email, name, is_approved, role, session_version) "
+            "VALUES (:g, :e, 'Session User', :a, :r, :sv) RETURNING id"
+        ),
+        {"g": google_id, "e": email, "a": approved, "r": role, "sv": session_version},
+    )
+    await db_session.commit()
+    return row.scalar_one()
+
+
+async def _session_version(db_session, user_id: int) -> int:
+    row = await db_session.execute(
+        text("SELECT session_version FROM users WHERE id = :uid"), {"uid": user_id}
+    )
+    return row.scalar_one()
+
+
+def _mint_session_jwt(
+    user_id: int,
+    *,
+    ver=None,
+    include_ver: bool = True,
+    expired: bool = False,
+) -> str:
+    """Mint a session JWT signed with the app's HS256 secret."""
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user_id),
+        "iat": now - timedelta(seconds=60),
+        "exp": now + (timedelta(seconds=-60) if expired else timedelta(days=1)),
+    }
+    if include_ver:
+        payload["ver"] = ver
+    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 
 # ---------------------------------------------------------------------------
@@ -654,3 +731,246 @@ class TestAuthGoogleCallback:
         assert resp.status_code in (302, 307)
         assert resp.headers["location"] == "http://localhost:4200/login?error=denied"
         _assert_oauth_cookies_cleared(resp)
+
+# ---------------------------------------------------------------------------
+# Session revocation — session_version issuance & cookie validation
+# ---------------------------------------------------------------------------
+
+
+class TestSessionVersionIssuance:
+    @pytest.mark.asyncio
+    async def test_issued_session_jwt_contains_ver_and_iat(
+        self, api_client, db_session, monkeypatch
+    ):
+        """The session cookie issued by the callback carries `ver` (the user's
+        current session_version) and an `iat` claim."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        # Pre-approve the account so the callback issues a session cookie.
+        await _seed_user(db_session, google_id=_GOOGLE_SUB, email=_GOOGLE_EMAIL)
+        hs = await _handshake(api_client)
+        await _seed_callback_cookies(api_client, hs)
+
+        token = _mint_id_token(nonce=hs["nonce"])
+        _install_google_mock(monkeypatch, _make_handler(id_token=token))
+
+        resp = await api_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs["state"]},
+        )
+        assert resp.status_code in (302, 307)
+        session_token = resp.cookies["session"]
+        claims = jwt.decode(
+            session_token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM]
+        )
+        assert claims["ver"] == 1
+        assert isinstance(claims["iat"], (int, float))
+
+    @pytest.mark.asyncio
+    async def test_me_accepts_fresh_session_cookie(
+        self, cookie_client, db_session, monkeypatch
+    ):
+        """End-to-end: callback login -> GET /api/auth/me with the issued cookie
+        passes the ver check and returns 200."""
+        monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:4200")
+        await _seed_user(db_session, google_id=_GOOGLE_SUB, email=_GOOGLE_EMAIL)
+        hs = await _handshake(cookie_client)
+        await _seed_callback_cookies(cookie_client, hs)
+
+        token = _mint_id_token(nonce=hs["nonce"])
+        _install_google_mock(monkeypatch, _make_handler(id_token=token))
+
+        resp = await cookie_client.get(
+            "/api/auth/google/callback",
+            params={"code": "auth-code", "state": hs["state"]},
+        )
+        assert resp.status_code in (302, 307)
+        assert "session" in resp.cookies
+
+        me = await cookie_client.get("/api/auth/me")
+        assert me.status_code == 200
+        assert me.json()["email"] == _GOOGLE_EMAIL
+
+
+class TestCookieVerValidation:
+    """_load_cookie_user must reject missing, non-integer (incl. bool), or
+    mismatched `ver` claims with HTTP 401 — on business routes AND the cookie
+    break-glass admin path."""
+
+    @pytest.mark.asyncio
+    async def test_me_rejects_token_without_ver(self, cookie_client, db_session):
+        uid = await _seed_user(db_session, google_id="ver-missing", email="vm@example.com")
+        token = _mint_session_jwt(uid, include_ver=False)
+        resp = await cookie_client.get("/api/auth/me", cookies={"session": token})
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_ver", [True, False, "1", 1.0, None], ids=["true", "false", "str", "float", "null"]
+    )
+    async def test_me_rejects_non_integer_ver(self, cookie_client, db_session, bad_ver):
+        """bool is an int subclass in Python — ver=True/False must still be rejected."""
+        uid = await _seed_user(db_session, google_id="ver-nonint", email="vni@example.com")
+        token = _mint_session_jwt(uid, ver=bad_ver)
+        resp = await cookie_client.get("/api/auth/me", cookies={"session": token})
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_me_rejects_mismatched_ver(self, cookie_client, db_session):
+        """A token whose ver lags the user's session_version is rejected (legacy
+        tokens without a current ver can never bypass revocation)."""
+        uid = await _seed_user(
+            db_session, google_id="ver-mismatch", email="vmm@example.com", session_version=2
+        )
+        token = _mint_session_jwt(uid, ver=1)
+        resp = await cookie_client.get("/api/auth/me", cookies={"session": token})
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_admin_cookie_break_glass_rejects_mismatched_ver(
+        self, cookie_client, db_session
+    ):
+        """The break-glass admin path validates ver too (require_any_admin ->
+        _load_cookie_user)."""
+        uid = await _seed_user(
+            db_session,
+            google_id="ver-admin-mm",
+            email="vam@example.com",
+            role="admin",
+            session_version=3,
+        )
+        token = _mint_session_jwt(uid, ver=2)
+        resp = await cookie_client.get("/api/admin/users", cookies={"session": token})
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_admin_cookie_break_glass_accepts_matching_ver(
+        self, cookie_client, db_session
+    ):
+        uid = await _seed_user(
+            db_session,
+            google_id="ver-admin-ok",
+            email="vak@example.com",
+            role="admin",
+            session_version=2,
+        )
+        token = _mint_session_jwt(uid, ver=2)
+        resp = await cookie_client.get("/api/admin/users", cookies={"session": token})
+        assert resp.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Idempotent logout & server-side revocation
+# ---------------------------------------------------------------------------
+
+
+class TestLogoutHardening:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cookie_case", ["missing", "garbage", "expired", "no_ver"], ids=["missing", "garbage", "expired", "no_ver"]
+    )
+    async def test_logout_always_200_and_clears_cookie(
+        self, cookie_client, db_session, cookie_case
+    ):
+        """Logout without a valid matching session cookie still returns
+        HTTP 200 {"ok": true} and clears the session cookie."""
+        cookies = {}
+        if cookie_case == "garbage":
+            cookies = {"session": "not-a-jwt"}
+        elif cookie_case == "expired":
+            uid = await _seed_user(db_session, google_id="lo-exp", email="loe@example.com")
+            cookies = {"session": _mint_session_jwt(uid, ver=1, expired=True)}
+        elif cookie_case == "no_ver":
+            uid = await _seed_user(db_session, google_id="lo-nover", email="lon@example.com")
+            cookies = {"session": _mint_session_jwt(uid, include_ver=False)}
+
+        resp = await cookie_client.post("/api/auth/logout", cookies=cookies)
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+        clearing = [h for h in resp.headers.get_list("set-cookie") if h.startswith("session=")]
+        assert clearing, "session deletion cookie missing"
+        assert "Max-Age=0" in clearing[0]
+
+    @pytest.mark.asyncio
+    async def test_logout_revokes_session_and_replay_is_rejected(
+        self, cookie_client, db_session
+    ):
+        """Logout with a valid matching cookie increments session_version; a
+        copied/stolen token from that session is rejected on the next request."""
+        uid = await _seed_user(db_session, google_id="lo-revoke", email="lor@example.com")
+        token = _mint_session_jwt(uid, ver=1)
+
+        # Sanity: the token works before logout
+        assert (await cookie_client.get("/api/auth/me", cookies={"session": token})).status_code == 200
+
+        out = await cookie_client.post("/api/auth/logout", cookies={"session": token})
+        assert out.status_code == 200
+        assert await _session_version(db_session, uid) == 2
+
+        # The very same cookie is now revoked server-side
+        replay = await cookie_client.get("/api/auth/me", cookies={"session": token})
+        assert replay.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_logout_with_stale_token_does_not_bump_newer_version(
+        self, cookie_client, db_session
+    ):
+        """A token from an older session (ver lagging session_version) must not
+        revoke a newer login: the conditional UPDATE matches no row."""
+        uid = await _seed_user(
+            db_session, google_id="lo-stale", email="los@example.com", session_version=5
+        )
+        stale_token = _mint_session_jwt(uid, ver=4)
+
+        resp = await cookie_client.post("/api/auth/logout", cookies={"session": stale_token})
+        assert resp.status_code == 200
+        assert await _session_version(db_session, uid) == 5  # unchanged
+
+    @pytest.mark.asyncio
+    async def test_logout_with_unapproved_user_cookie_returns_200_and_clears(
+        self, cookie_client, db_session
+    ):
+        """Logout never depends on get_current_user — even an unapproved user's
+        valid token gets the idempotent 200 + cookie clear."""
+        uid = await _seed_user(
+            db_session, google_id="lo-unapproved", email="lou@example.com", approved=False
+        )
+        token = _mint_session_jwt(uid, ver=1)
+        resp = await cookie_client.post("/api/auth/logout", cookies={"session": token})
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+        clearing = [h for h in resp.headers.get_list("set-cookie") if h.startswith("session=")]
+        assert clearing and "Max-Age=0" in clearing[0]
+
+
+# ---------------------------------------------------------------------------
+# JWT configuration hardening
+# ---------------------------------------------------------------------------
+
+
+class TestJwtConfigHardening:
+    def _settings(self, **overrides) -> Settings:
+        base = {
+            "GOOGLE_CLIENT_ID": "test-client-id",
+            "GOOGLE_CLIENT_SECRET": "test-client-secret",
+            "JWT_SECRET": "x" * 32,
+        }
+        base.update(overrides)
+        return Settings(**base)
+
+    def test_default_jwt_expire_days_is_14(self):
+        assert self._settings().JWT_EXPIRE_DAYS == 14
+
+    def test_jwt_secret_shorter_than_32_rejected(self):
+        from pydantic_core import ValidationError
+
+        with pytest.raises(ValidationError):
+            self._settings(JWT_SECRET="short-but-not-empty")
+
+    def test_jwt_secret_length_checked_after_stripping(self):
+        from pydantic_core import ValidationError
+
+        # 31 chars + trailing whitespace -> still only 31 after stripping
+        with pytest.raises(ValidationError):
+            self._settings(JWT_SECRET="y" * 31 + "  ")
+        # exactly 32 chars after stripping is accepted
+        assert self._settings(JWT_SECRET="z" * 32 + " ").JWT_SECRET.strip() == "z" * 32

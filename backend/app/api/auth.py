@@ -27,7 +27,7 @@ from app.api.deps import get_current_user
 from app.config import settings
 from app.db import get_session
 from app.models import User
-from app.security import create_jwt
+from app.security import create_jwt, decode_jwt
 
 router = APIRouter()
 
@@ -270,7 +270,7 @@ async def auth_google_callback(
                 VALUES (:google_id, :email, :name)
                 ON CONFLICT (google_id) DO UPDATE
                   SET email = EXCLUDED.email, name = EXCLUDED.name
-                RETURNING id, is_approved
+                RETURNING id, is_approved, session_version
             """),
             {"google_id": google_id, "email": email, "name": name},
         )
@@ -279,7 +279,7 @@ async def auth_google_callback(
         await session.rollback()
         return _denied_response()
     row = result.fetchone()
-    user_id, is_approved = row[0], row[1]
+    user_id, is_approved, session_version = row[0], row[1], row[2]
 
     if not is_approved:
         response = RedirectResponse(f"{settings.FRONTEND_URL}/login?error=not_approved")
@@ -293,7 +293,7 @@ async def auth_google_callback(
     )
     await session.commit()
 
-    token = create_jwt(user_id)
+    token = create_jwt(user_id, session_version)
     response = RedirectResponse(settings.FRONTEND_URL)
     _clear_oauth_cookies(response)
     response.set_cookie("session", token, **_cookie_kwargs(max_age=settings.JWT_EXPIRE_DAYS * 86400))
@@ -320,8 +320,40 @@ async def auth_me(
 
 
 @router.post("/auth/logout")
-async def auth_logout(_: User = Depends(get_current_user)) -> JSONResponse:
-    """Clear session cookie."""
+async def auth_logout(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> JSONResponse:
+    """Idempotent logout: always clears the session cookie with matched
+    attributes and returns 200 {"ok": true} — even for missing, expired,
+    invalid, or unapproved cookies (no get_current_user dependency).
+
+    When a valid, non-expired session JWT with integer `sub` and integer `ver`
+    is present, it atomically increments users.session_version ONLY while the
+    stored version still matches the token's `ver` — so a stolen/copied token
+    from this session is revoked immediately, while a stale token from an
+    older login can never bump a newer session's version.
+    """
+    token = request.cookies.get("session")
+    if token:
+        try:
+            payload = decode_jwt(token)
+            user_id = int(payload["sub"])
+            ver = payload.get("ver")
+        except (jwt.PyJWTError, KeyError, ValueError):
+            pass  # expired/invalid token — still clear the cookie below
+        else:
+            # bool is an int subclass in Python — reject booleans explicitly.
+            if isinstance(ver, int) and not isinstance(ver, bool):
+                await session.execute(
+                    text(
+                        "UPDATE users SET session_version = session_version + 1 "
+                        "WHERE id = :uid AND session_version = :ver"
+                    ),
+                    {"uid": user_id, "ver": ver},
+                )
+                await session.commit()
+
     response = JSONResponse({"ok": True})
     response.delete_cookie("session", **_cookie_kwargs())
     return response
