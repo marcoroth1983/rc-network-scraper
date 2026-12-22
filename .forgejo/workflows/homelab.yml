@@ -1,0 +1,23 @@
+# Deploy main to homelab testbench (CT 9500 webdev) on every push to main.
+# Host-mode runner on CT 9850 (label: webdev-deploy); deploy.sh owns sync,
+# docker compose build/up, and bounded health check.
+name: homelab
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: webdev-deploy
+    timeout-minutes: 15
+    # Serialize overlapping main pushes against the single webdev target.
+    concurrency:
+      group: homelab
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check deploy.sh syntax
+        run: bash -n ./deploy.sh
+      - name: Deploy to homelab CT 9500
+        run: bash ./deploy.sh
